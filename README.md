@@ -41,6 +41,23 @@ harnesses:
 
 A Harness that is not in `harnesses` gets "Unsupported Harness".
 
+## A Workbench image for Claude Code
+
+`images/claude-code/Dockerfile` builds an image for Workbenches that run Claude Code: Node 22, git, ssh, and the stock ACP adapter [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp), pinned to 0.109.1, the version that declares support for MCP servers of type `acp`. The adapter is at `/opt/matara/bin/claude-agent-acp`, and runs as the non-root user `node` with a writable home (`/home/node`) and the working directory `/workspace`. Build it locally; nothing is published:
+
+```sh
+docker build -t ducktory-workbench-claude-code:local images/claude-code
+```
+
+[`examples/claude-code.yaml`](examples/claude-code.yaml) is a configuration whose offer uses that image and whose `claude-code` Harness starts the adapter. Its `env_file` holds the model credentials, one of:
+
+```sh
+ANTHROPIC_API_KEY=sk-ant-...
+CLAUDE_CODE_OAUTH_TOKEN=...
+```
+
+Keep the file readable only by the user that runs the provider. A test that needs Docker builds the image and checks, without credentials, that the adapter answers an ACP `initialize` through the provider and declares `agentCapabilities.mcpCapabilities.acp`.
+
 ## Run it
 
 Build with the Rust toolchain in `mise.toml`, and run it on a machine whose Docker socket it can reach (`DOCKER_HOST` is honored):

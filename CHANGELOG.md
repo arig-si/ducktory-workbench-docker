@@ -11,6 +11,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 - `agent/start` runs the Harness's `command` inside the Workbench's container with the variables of its `env_file`. The agent's stdout lines become `client/message`, each `agent/message` becomes a line on its stdin, and `agent/exited` carries the exit code. `agent/attach` replays the messages a dropped connection missed, or answers "Messages gone" when the provider no longer keeps them. A Harness that is not configured gets "Unsupported Harness". (#4)
 - The README says what the provider is, how to configure and run it, and how it reacts to the server's closing codes. (#5)
 - The repository skeleton: a Rust crate and CI. (#1)
+- An image for Claude Code Workbenches (`images/claude-code`): Node, git and the ACP adapter `@agentclientprotocol/claude-agent-acp` 0.109.1, run as a non-root user, with an example configuration. (#7)
 
 ### Fixed
 
