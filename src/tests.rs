@@ -1293,3 +1293,65 @@ async fn an_agent_whose_stdin_breaks_is_ended_and_removed() {
     .await;
     assert_agent_lost(&run, &mut conn).await;
 }
+
+#[tokio::test]
+async fn stopping_an_agent_restarts_the_container_and_keeps_the_workbench() {
+    let run = start("stop-agent", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.say(0, "{\"a\":1}\n");
+    assert_eq!(client_message(&mut conn).await, (1, "{\"a\":1}".into()));
+    let restarts = run.docker.restarts.lock().unwrap().len();
+    let answer = conn
+        .call("agent/stop", json!({"workbenchId": "wb_1"}))
+        .await;
+    assert_eq!(answer["result"], json!({}));
+    assert_eq!(run.docker.restarts.lock().unwrap().len(), restarts + 1);
+    assert_eq!(run.docker.containers.lock().unwrap().len(), 1);
+    run.docker.finish(0, Some(137));
+    assert_eq!(conn.try_recv_json(Duration::from_millis(300)).await, None);
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32005);
+    let listed = conn.call("workbench/list", json!({})).await;
+    assert_eq!(listed["result"]["workbenches"][0]["state"], "ready");
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    assert_eq!(run.docker.execs.lock().unwrap().len(), 2);
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+    run.docker.say(1, "{\"b\":2}\n");
+    assert_eq!(client_message(&mut conn).await, (1, "{\"b\":2}".into()));
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"hi\":1}"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(1).await, "{\"hi\":1}\n");
+}
+
+#[tokio::test]
+async fn stopping_a_workbench_without_an_agent_succeeds_and_an_unknown_one_fails() {
+    let run = start("stop-none", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn
+        .call("agent/stop", json!({"workbenchId": "wb_x"}))
+        .await;
+    assert_eq!(answer["error"]["code"], -32004);
+    ready_workbench(&mut conn).await;
+    let answer = conn
+        .call("agent/stop", json!({"workbenchId": "wb_1"}))
+        .await;
+    assert_eq!(answer["result"], json!({}));
+    assert!(run.docker.restarts.lock().unwrap().is_empty());
+}

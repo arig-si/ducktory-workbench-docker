@@ -279,3 +279,85 @@ async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
         .await;
     task.abort();
 }
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn stopping_an_agent_ends_its_process_and_keeps_the_files_it_wrote() {
+    use crate::docker::{ExecSpec, Exit};
+    use futures_util::StreamExt;
+
+    let provider_id = format!("wprv_teststop{}", std::process::id());
+    let engine = Arc::new(Engine::connect().unwrap());
+    let _cleanup = Cleanup(engine.clone(), provider_id.clone());
+    let command = "[sh, -c, 'echo kept > /root/kept; while read line; do :; done']";
+    let (server, task, _dir) = super::launch_with(
+        "real-stop",
+        "t",
+        engine.clone(),
+        crate::agent::Limits::default(),
+        command,
+    )
+    .await;
+    let mut conn = server.accept().await;
+    conn.initialize_as(&provider_id).await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    let w = changed(&mut conn).await;
+    assert_eq!(w["state"], "ready", "{w}");
+    let start = json!({"workbenchId": "wb_1", "harness": "echo"});
+    conn.call("agent/start", start.clone()).await;
+    let container = engine.list(&provider_id).await.unwrap()[0]
+        .container_id
+        .clone();
+    let run = |engine: Arc<Engine>, container: String, script: &'static str| async move {
+        let spec = ExecSpec {
+            container_id: container,
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            env: vec![],
+        };
+        let mut process = engine.exec(&spec).await.unwrap();
+        while process.stdout.next().await.is_some() {}
+        process.exit.await == Exit::Gone(Some(0))
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        run(
+            engine.clone(),
+            container.clone(),
+            "ps | grep -q '[w]hile read'"
+        )
+        .await
+    );
+
+    let answer = conn
+        .call("agent/stop", json!({"workbenchId": "wb_1"}))
+        .await;
+    assert_eq!(answer["result"], json!({}));
+    assert!(
+        !run(
+            engine.clone(),
+            container.clone(),
+            "ps | grep -q '[w]hile read'"
+        )
+        .await
+    );
+    assert!(run(engine.clone(), container.clone(), "grep -q kept /root/kept").await);
+    let answer = conn
+        .call(
+            "agent/attach",
+            json!({"workbenchId": "wb_1", "lastReceived": 0}),
+        )
+        .await;
+    assert_eq!(answer["error"]["code"], -32005);
+    conn.call("agent/start", start).await;
+    let answer = conn
+        .call(
+            "agent/attach",
+            json!({"workbenchId": "wb_1", "lastReceived": 0}),
+        )
+        .await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    task.abort();
+}
