@@ -52,6 +52,7 @@ pub struct Process {
     pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
     pub stdout: BoxStream<'static, Result<Vec<u8>, String>>,
     pub exit: Pin<Box<dyn Future<Output = Exit> + Send>>,
+    pub stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[async_trait]
@@ -248,6 +249,7 @@ impl Docker for Engine {
             stdin: input,
             stdout,
             exit,
+            stop: None,
         })
     }
 }

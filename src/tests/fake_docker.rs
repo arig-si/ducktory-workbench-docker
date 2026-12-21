@@ -197,6 +197,7 @@ impl Docker for FakeDocker {
             stdin: Box::pin(writer),
             stdout,
             exit: Box::pin(async move { exit_rx.await.unwrap_or(Exit::Gone(None)) }),
+            stop: None,
         })
     }
 }

@@ -1,4 +1,5 @@
 mod docker;
+mod ducktory;
 mod fake_docker;
 mod server;
 
@@ -30,6 +31,13 @@ fn timing() -> Timing {
         replaced_wait: Duration::from_millis(400),
     }
 }
+
+const STUB_AGENT: &str = r#"#!/bin/sh
+echo $$ > "$(dirname "$0")/pid"
+printf '{"container":"%s","key":"%s","base":"%s","models":%s,"calls":"%s","timeout":"%s","home":"%s"}\n' "$DUCKTORY_CONTAINER" "$DUCKTORY_API_KEY" "$DUCKTORY_BASE_URL" "$DUCKTORY_MODELS" "$DUCKTORY_MAX_MODEL_CALLS" "$DUCKTORY_TURN_TIMEOUT_SECONDS" "$HOME"
+while read line; do echo "$line"; done
+exit 4
+"#;
 
 struct Running {
     server: Server,
@@ -131,16 +139,22 @@ async fn launch_on(
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
     let env_file = dir.0.join("agent.env");
     std::fs::write(&env_file, "MODEL_KEY=sk-test\n").unwrap();
+    let ducktory_env = dir.0.join("ducktory.env");
+    std::fs::write(&ducktory_env, "DUCKTORY_API_KEY=sk-ducktory\n").unwrap();
+    let stub = dir.0.join("ducktory-agent");
+    std::fs::write(&stub, STUB_AGENT).unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let config = Config::parse(&format!(
-        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: {}}}\nharnesses:\n  echo:\n    command: {}\n    env_file: {}\n",
+        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: {}}}\nharnesses:\n  echo:\n    command: {}\n    env_file: {}\n  ducktory:\n    env_file: {}\n    base_url: https://models.example.com/v1\n    models: [gpt-5, {{id: mini, input: 0.5}}]\n    max_model_calls: 7\n",
         server.url,
         token_file.display(),
         image,
         command,
-        env_file.display()
+        env_file.display(),
+        ducktory_env.display()
     ))
     .unwrap();
-    let provider: Arc<Provider> = Provider::with_limits(&config, docker, limits);
+    let provider: Arc<Provider> = Provider::with_limits(&config, docker, stub, limits);
     let task = tokio::spawn(socket::run(
         provider,
         socket::Settings {
@@ -683,7 +697,7 @@ async fn agent_start_fails_for_an_unsupported_harness_and_an_unknown_workbench()
     let answer = conn
         .call(
             "agent/start",
-            json!({"workbenchId": "wb_1", "harness": "ducktory"}),
+            json!({"workbenchId": "wb_1", "harness": "other"}),
         )
         .await;
     assert_eq!(answer["error"]["code"], -32003);
