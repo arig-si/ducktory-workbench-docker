@@ -7,3 +7,11 @@ repository = "https://github.com/arig-si/ducktory-workbench-docker"
 description = "A Ducktory Workbench Provider that supplies Workbenches as Docker containers."
 
 [dependencies]
+futures-util = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "net", "io-util"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter"] }
