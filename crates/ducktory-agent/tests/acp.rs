@@ -7,6 +7,19 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+#[derive(Clone)]
+enum Reply {
+    Sse(String),
+    After(Duration, String),
+    Status(u16, String),
+}
+
+impl From<String> for Reply {
+    fn from(sse: String) -> Reply {
+        Reply::Sse(sse)
+    }
+}
+
 struct Model {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -37,7 +50,8 @@ fn tool_reply(name: &str, arguments: &str, input: u64, output: u64) -> String {
     .concat()
 }
 
-async fn fake_model(replies: Vec<String>) -> Model {
+async fn fake_model(replies: Vec<impl Into<Reply>>) -> Model {
+    let replies: Vec<Reply> = replies.into_iter().map(Into::into).collect();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -74,13 +88,26 @@ async fn fake_model(replies: Vec<String>) -> Model {
             let Some(reply) = replies.next() else {
                 continue;
             };
-            let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                reply.len()
-            );
-            socket.write_all(head.as_bytes()).await.unwrap();
-            socket.write_all(reply.as_bytes()).await.unwrap();
-            socket.shutdown().await.ok();
+            let (status, delay, reply) = match reply {
+                Reply::Sse(body) => (200, Duration::ZERO, body),
+                Reply::After(delay, body) => (200, delay, body),
+                Reply::Status(code, body) => (code, Duration::ZERO, body),
+            };
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    if status == 200 {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                    reply.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(reply.as_bytes()).await;
+                socket.shutdown().await.ok();
+            });
         }
     });
     Model { url, requests }
@@ -93,6 +120,14 @@ struct Client {
     next: u64,
     notifications: Vec<Value>,
     mcp_calls: Vec<Value>,
+    mcp: McpMode,
+}
+
+#[derive(Default, Clone)]
+struct McpMode {
+    fail_lists: usize,
+    names: Option<Vec<&'static str>>,
+    paged: bool,
 }
 
 const MODELS: &str = r#"[{"id":"small","input":1.0,"output":2.0},{"id":"big","input":10.0,"output":20.0,"cached_read":1.0},{"id":"free"}]"#;
@@ -116,7 +151,7 @@ impl Client {
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -129,6 +164,7 @@ impl Client {
             next: 0,
             notifications: Vec::new(),
             mcp_calls: Vec::new(),
+            mcp: McpMode::default(),
         }
     }
 
@@ -152,12 +188,10 @@ impl Client {
                 .expect("the agent is still running");
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["method"] == "mcp/message" {
-                let result = self.mcp(&message["params"]);
                 self.mcp_calls.push(message["params"].clone());
-                self.send(
-                    json!({"jsonrpc": "2.0", "id": message["id"], "result": {"result": result}}),
-                )
-                .await;
+                let reply = self.mcp(&message["params"]);
+                self.send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
+                    .await;
             } else if message.get("method").is_some() {
                 self.notifications.push(message);
             } else if message["id"] == json!(id) {
@@ -166,15 +200,32 @@ impl Client {
         }
     }
 
-    fn mcp(&self, params: &Value) -> Value {
-        match params["method"].as_str().unwrap() {
-            "tools/list" => json!({"tools": [{
-                "name": "echo",
+    fn mcp(&mut self, params: &Value) -> Value {
+        let tool = |name: &str| {
+            json!({
+                "name": name,
                 "description": "Echo the text",
                 "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
-            }]}),
+            })
+        };
+        match params["method"].as_str().unwrap() {
+            "tools/list" => {
+                if self.mcp.fail_lists > 0 {
+                    self.mcp.fail_lists -= 1;
+                    return json!({"error": {"code": -32000, "message": "list is broken today"}});
+                }
+                if self.mcp.paged {
+                    return if params["params"]["cursor"] == "page-2" {
+                        json!({"result": {"tools": [tool("echo_two")]}})
+                    } else {
+                        json!({"result": {"tools": [tool("echo")], "nextCursor": "page-2"}})
+                    };
+                }
+                let names = self.mcp.names.clone().unwrap_or_else(|| vec!["echo"]);
+                json!({"result": {"tools": names.into_iter().map(tool).collect::<Vec<_>>()}})
+            }
             "tools/call" => {
-                json!({"content": [{"type": "text", "text": format!("echo: {}", params["params"]["arguments"]["text"].as_str().unwrap())}]})
+                json!({"result": {"content": [{"type": "text", "text": format!("echo: {}", params["params"]["arguments"]["text"].as_str().unwrap())}]}})
             }
             other => panic!("unexpected MCP method {other}"),
         }
@@ -213,6 +264,44 @@ impl Client {
             json!({"sessionId": "1", "prompt": [{"type": "text", "text": text}]}),
         )
         .await
+    }
+
+    async fn prompt_and_cancel(&mut self, text: &str, after: Duration) -> Value {
+        self.next += 1;
+        let id = self.next;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": "1", "prompt": [{"type": "text", "text": text}]}}))
+            .await;
+        tokio::time::sleep(after).await;
+        self.send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "1"}}),
+        )
+        .await;
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line())
+                .await
+                .expect("the cancelled Turn is answered")
+                .unwrap()
+                .expect("the agent is still running");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["method"] == "mcp/message" {
+                self.mcp_calls.push(message["params"].clone());
+                let reply = self.mcp(&message["params"]);
+                self.send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
+                    .await;
+            } else if message.get("method").is_some() {
+                self.notifications.push(message);
+            } else if message["id"] == json!(id) {
+                return message;
+            }
+        }
+    }
+
+    fn used(&self) -> Vec<u64> {
+        self.notifications
+            .iter()
+            .filter(|n| n["params"]["update"]["sessionUpdate"] == "usage_update")
+            .map(|n| n["params"]["update"]["used"].as_u64().unwrap())
+            .collect()
     }
 
     fn costs(&self) -> Vec<f64> {
@@ -325,6 +414,7 @@ async fn it_uses_the_mcp_server_and_the_cost_adds_up_across_calls_and_turns() {
     let second = model.requests.lock().unwrap()[1].to_string();
     assert!(second.contains("echo: ping"));
     assert_eq!(client.costs(), vec![1.0, 3.0]);
+    assert_eq!(client.used(), vec![1_000_000, 1_000_000]);
     client.prompt("more").await;
     assert_eq!(client.costs(), vec![1.0, 3.0, 4.0]);
     assert_eq!(client.mcp_calls.len(), 2);
@@ -333,7 +423,7 @@ async fn it_uses_the_mcp_server_and_the_cost_adds_up_across_calls_and_turns() {
 
 #[tokio::test]
 async fn only_acp_mcp_servers_and_the_workspace_are_accepted() {
-    let model = fake_model(vec![]).await;
+    let model = fake_model(Vec::<Reply>::new()).await;
     let mut client = Client::start(settings(&model));
     client
         .call(
@@ -355,20 +445,6 @@ async fn only_acp_mcp_servers_and_the_workspace_are_accepted() {
 }
 
 #[tokio::test]
-async fn it_stops_after_the_configured_number_of_model_calls() {
-    let tool = tool_reply("echo", "{\"text\":\"x\"}", 1, 1);
-    let model = fake_model(vec![tool.clone(), tool.clone(), tool.clone()]).await;
-    let mut env = settings(&model);
-    env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
-    env.push(("DUCKTORY_MAX_MODEL_CALLS", "2".into()));
-    let mut client = Client::start(env);
-    client.open(true).await;
-    let answer = client.prompt("loop").await;
-    assert!(answer["error"].is_object(), "{answer}");
-    assert_eq!(model.requests.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
 async fn it_does_not_start_without_its_settings() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ducktory-agent"))
         .env_clear()
@@ -378,6 +454,187 @@ async fn it_does_not_start_without_its_settings() {
         .spawn()
         .unwrap();
     assert!(!child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn a_failed_mcp_listing_fails_that_prompt_with_the_reason_and_the_session_lives_on() {
+    let model = fake_model(vec![text_reply("fine", 1, 1)]).await;
+    let mut client = Client::start(settings(&model));
+    client.mcp.fail_lists = 1;
+    client.open(true).await;
+    let first = client.prompt("one").await;
+    let message = first["error"]["message"].as_str().unwrap();
+    assert!(message.contains("list is broken today"), "{first}");
+    let second = client.prompt("two").await;
+    assert_eq!(second["result"]["stopReason"], "end_turn", "{second}");
+    assert_eq!(client.said(), "fine");
+}
+
+#[tokio::test]
+async fn an_mcp_tool_with_the_name_of_an_own_tool_is_refused_by_name_and_the_session_answers() {
+    let model = fake_model(vec![text_reply("never", 1, 1)]).await;
+    let mut client = Client::start(settings(&model));
+    client.mcp.names = Some(vec!["echo", "shell"]);
+    client.open(true).await;
+    for _ in 0..2 {
+        let answer = client.prompt("go").await;
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("shell"), "{answer}");
+    }
+    assert!(model.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_tools_are_listed_across_all_pages() {
+    let model = fake_model(vec![
+        tool_reply("echo_two", "{\"text\":\"from page two\"}", 1, 1),
+        text_reply("ok", 1, 1),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.mcp.paged = true;
+    client.open(true).await;
+    let answer = client.prompt("go").await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let second = model.requests.lock().unwrap()[1].to_string();
+    assert!(second.contains("echo: from page two"));
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_ends_as_cancelled_and_leaves_no_trace_in_the_history() {
+    let model = fake_model(vec![
+        Reply::After(Duration::from_secs(30), text_reply("too late", 1, 1)),
+        Reply::Sse(text_reply("second answer", 1, 1)),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    let cancelled = client
+        .prompt_and_cancel("first prompt", Duration::from_millis(400))
+        .await;
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+    let answer = client.prompt("second prompt").await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(client.said(), "second answer");
+    let request = model.requests.lock().unwrap()[1].to_string();
+    assert!(request.contains("second prompt"));
+    assert!(!request.contains("first prompt"), "{request}");
+}
+
+#[tokio::test]
+async fn a_cancel_before_any_turn_does_not_cancel_the_next_one() {
+    let model = fake_model(vec![text_reply("hi", 1, 1)]).await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    client
+        .send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "1"}}))
+        .await;
+    let answer = client.prompt("go").await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+}
+
+#[tokio::test]
+async fn an_unchanged_model_is_accepted_after_the_first_prompt_and_another_is_not() {
+    let model = fake_model(vec![text_reply("hi", 1, 1)]).await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    client.prompt("go").await;
+    let same = client
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": "1", "configId": "model", "type": "select", "value": "small"}),
+        )
+        .await;
+    assert_eq!(
+        same["result"]["configOptions"][0]["currentValue"], "small",
+        "{same}"
+    );
+    let other = client
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": "1", "configId": "model", "type": "select", "value": "big"}),
+        )
+        .await;
+    assert!(other["error"].is_object());
+}
+
+#[tokio::test]
+async fn failures_say_what_happened_and_never_show_the_key() {
+    let model = fake_model(vec![
+        Reply::Status(
+            401,
+            json!({"error": {"message": "Incorrect API key provided: sk-test"}}).to_string(),
+        ),
+        Reply::Status(
+            503,
+            json!({"error": {"message": "upstream is down"}}).to_string(),
+        ),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    let unauthorized = client.prompt("go").await;
+    let message = unauthorized["error"]["message"].as_str().unwrap();
+    assert!(message.contains("model call failed"), "{unauthorized}");
+    assert!(
+        message.contains("401") || message.contains("Incorrect API key"),
+        "{message}"
+    );
+    assert!(!message.contains("sk-test"), "{message}");
+    let down = client.prompt("again").await;
+    assert!(
+        down["error"]["message"].as_str().unwrap().contains("503")
+            || down["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("upstream")
+    );
+}
+
+#[tokio::test]
+async fn the_call_limit_is_named_in_the_error() {
+    let tool = tool_reply("echo", "{\"text\":\"x\"}", 1, 1);
+    let model = fake_model(vec![
+        tool.clone(),
+        tool.clone(),
+        tool.clone(),
+        tool.clone(),
+        tool,
+    ])
+    .await;
+    let mut env = settings(&model);
+    env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
+    env.push(("DUCKTORY_MAX_MODEL_CALLS", "2".into()));
+    let mut client = Client::start(env);
+    client.open(true).await;
+    let answer = client.prompt("loop").await;
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("2 model calls"), "{answer}");
+    let again = client.prompt("again").await;
+    assert!(
+        again["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2 model calls"),
+        "{again}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_final_answer_after_work_is_not_an_error() {
+    let model = fake_model(vec![
+        tool_reply("echo", "{\"text\":\"x\"}", 1, 1),
+        text_reply("", 1, 1),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(true).await;
+    let answer = client.prompt("work").await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(client.said(), "");
 }
 
 mod docker {
@@ -428,9 +685,7 @@ mod docker {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "needs Docker"]
-    async fn its_tools_act_in_the_container_in_workspace() {
+    async fn workbench() -> (Docker, String, Gone) {
         let docker = Docker::connect_with_local_defaults().unwrap();
         let mut pull = docker.create_image(
             Some(
@@ -456,10 +711,197 @@ mod docker {
             .await
             .unwrap()
             .id;
-        let _gone = Gone(docker.clone(), id.clone());
+        let gone = Gone(docker.clone(), id.clone());
         docker.start_container(&id, None).await.unwrap();
         sh(&docker, &id, "mkdir -p /workspace").await;
+        (docker, id, gone)
+    }
 
+    fn agent_in(model: &Model, id: &str) -> Client {
+        let mut env = settings(model);
+        env.retain(|(name, _)| *name != "DUCKTORY_CONTAINER");
+        env.push(("DUCKTORY_CONTAINER", id.to_string()));
+        for name in ["DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"] {
+            if let Ok(value) = std::env::var(name) {
+                env.push((Box::leak(name.to_string().into_boxed_str()), value));
+            }
+        }
+        Client::start(env)
+    }
+
+    async fn count(docker: &Docker, id: &str, pattern: &str) -> usize {
+        sh(
+            docker,
+            id,
+            &format!("ps | grep -c '[{}]{}'; true", &pattern[..1], &pattern[1..]),
+        )
+        .await
+        .trim()
+        .parse()
+        .unwrap()
+    }
+
+    fn arguments(value: Value) -> String {
+        value.to_string()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_command_past_its_timeout_is_killed_and_what_it_wrote_comes_back() {
+        let (docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            tool_reply(
+                "shell",
+                &arguments(
+                    json!({"command": "echo started; sleep 301 & sleep 302", "timeout_seconds": 1}),
+                ),
+                1,
+                1,
+            ),
+            text_reply("ok", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        let answer = client.prompt("go").await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        let result = model.requests.lock().unwrap()[1].to_string();
+        assert!(result.contains("started"), "{result}");
+        assert!(result.contains("killed"), "{result}");
+        assert_eq!(count(&docker, &id, "sleep 30").await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_command_that_leaves_a_background_process_returns_when_it_exits() {
+        let (docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            tool_reply(
+                "shell",
+                &arguments(json!({"command": "sleep 303 & echo launched", "timeout_seconds": 60})),
+                1,
+                1,
+            ),
+            text_reply("ok", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        let started = std::time::Instant::now();
+        client.prompt("go").await;
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        let result = model.requests.lock().unwrap()[1].to_string();
+        assert!(result.contains("launched"), "{result}");
+        assert_eq!(count(&docker, &id, "sleep 303").await, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_cancel_kills_the_running_command_and_the_next_prompt_works() {
+        let (docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            tool_reply(
+                "shell",
+                &arguments(json!({"command": "sleep 304 & sleep 305"})),
+                1,
+                1,
+            ),
+            text_reply("second", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        let cancelled = client
+            .prompt_and_cancel("first", Duration::from_secs(2))
+            .await;
+        assert_eq!(
+            cancelled["result"]["stopReason"], "cancelled",
+            "{cancelled}"
+        );
+        for _ in 0..30 {
+            if count(&docker, &id, "sleep 30").await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(count(&docker, &id, "sleep 30").await, 0);
+        let answer = client.prompt("second prompt").await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        let request = model.requests.lock().unwrap()[1].to_string();
+        assert!(!request.contains("tool_calls"), "{request}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_write_that_the_shell_refuses_reports_why_even_with_a_large_content() {
+        let (_docker, id, _gone) = workbench().await;
+        let content = "x".repeat(6 * 1024 * 1024);
+        let model = fake_model(vec![
+            tool_reply(
+                "write",
+                &arguments(json!({"path": "/proc/nope/f.txt", "content": content})),
+                1,
+                1,
+            ),
+            text_reply("ok", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        client.prompt("go").await;
+        let result = model.requests.lock().unwrap()[1].to_string();
+        assert!(result.contains("mkdir"), "{result}");
+        assert!(!result.contains("Broken pipe"), "{result}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn long_output_keeps_its_tail_and_a_file_is_read_in_windows() {
+        let (_docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            tool_reply(
+                "shell",
+                &arguments(json!({"command": "seq 1 200000; echo FAILED-AT-THE-END; exit 1"})),
+                1,
+                1,
+            ),
+            tool_reply(
+                "write",
+                &arguments(json!({"path": "w.txt", "content": "0123456789"})),
+                1,
+                1,
+            ),
+            tool_reply(
+                "read",
+                &arguments(json!({"path": "w.txt", "offset": 2, "length": 3})),
+                1,
+                1,
+            ),
+            text_reply("ok", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        client.prompt("go").await;
+        let requests = model.requests.lock().unwrap().clone();
+        let shell = requests[1].to_string();
+        assert!(shell.contains("FAILED-AT-THE-END"), "tail kept");
+        assert!(shell.contains("bytes cut"));
+        assert!(shell.contains("exit code 1"));
+        assert!(shell.len() < 300_000, "{}", shell.len());
+        let read = requests[3].to_string();
+        assert!(read.contains("234"), "{read}");
+        assert!(read.contains("continue with offset 5"), "{read}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn its_tools_act_in_the_container_in_workspace() {
+        let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![
             tool_reply(
                 "shell",
@@ -477,15 +919,7 @@ mod docker {
             text_reply("done", 1, 1),
         ])
         .await;
-        let mut env = settings(&model);
-        env.retain(|(name, _)| *name != "DUCKTORY_CONTAINER");
-        env.push(("DUCKTORY_CONTAINER", id.clone()));
-        for name in ["DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"] {
-            if let Ok(value) = std::env::var(name) {
-                env.push((Box::leak(name.to_string().into_boxed_str()), value));
-            }
-        }
-        let mut client = Client::start(env);
+        let mut client = agent_in(&model, &id);
         client.open(false).await;
         let answer = client.prompt("work").await;
         assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
