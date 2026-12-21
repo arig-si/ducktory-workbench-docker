@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -6,10 +6,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::{Config, Offer};
-use crate::docker::{ContainerSpec, Docker, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL};
+use crate::agent::{Agent, Delivery, Limits};
+use crate::config::{Config, Harness, Offer, read_env_file};
+use crate::docker::{
+    ContainerSpec, Docker, ExecSpec, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL,
+};
 use crate::rpc::{
-    self, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError, UNKNOWN_OFFER,
+    self, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError, UNKNOWN_AGENT,
+    UNKNOWN_OFFER, UNKNOWN_WORKBENCH, UNSUPPORTED_HARNESS,
 };
 
 pub type Out = UnboundedSender<String>;
@@ -18,6 +22,7 @@ pub type After = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub struct Reply {
     pub result: Result<Value, RpcError>,
     pub after: Option<After>,
+    pub sent: bool,
 }
 
 impl From<Result<Value, RpcError>> for Reply {
@@ -25,6 +30,7 @@ impl From<Result<Value, RpcError>> for Reply {
         Reply {
             result,
             after: None,
+            sent: false,
         }
     }
 }
@@ -36,12 +42,15 @@ enum State {
     Failed,
 }
 
+const NOT_RUNNING: &str = "The container is not running";
+
 #[derive(Debug, Clone)]
 struct Workbench {
     offer: String,
     state: State,
     message: Option<String>,
     container: Option<String>,
+    generation: u64,
 }
 
 impl Workbench {
@@ -60,6 +69,10 @@ impl Workbench {
         }
         value
     }
+
+    fn holds_capacity(&self) -> bool {
+        self.state != State::Failed || self.container.is_some()
+    }
 }
 
 fn reference(container_id: &str) -> String {
@@ -70,11 +83,16 @@ fn reference(container_id: &str) -> String {
 struct Inner {
     provider_id: Option<String>,
     conn: Option<Out>,
+    generation: u64,
     workbenches: BTreeMap<String, Workbench>,
+    agents: BTreeMap<String, Arc<Agent>>,
+    locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 pub struct Provider {
     offers: Vec<Offer>,
+    harnesses: BTreeMap<String, Harness>,
+    limits: Limits,
     offers_json: Value,
     docker: Arc<dyn Docker>,
     inner: Mutex<Inner>,
@@ -90,6 +108,10 @@ fn string_param(params: &Value, name: &str) -> Result<String, RpcError> {
 
 impl Provider {
     pub fn new(config: &Config, docker: Arc<dyn Docker>) -> Arc<Provider> {
+        Provider::with_limits(config, docker, Limits::default())
+    }
+
+    pub fn with_limits(config: &Config, docker: Arc<dyn Docker>, limits: Limits) -> Arc<Provider> {
         let offers = config
             .offers
             .iter()
@@ -97,6 +119,8 @@ impl Provider {
             .collect::<Vec<_>>();
         Arc::new(Provider {
             offers: config.offers.clone(),
+            harnesses: config.harnesses.clone(),
+            limits,
             offers_json: json!({ "offers": offers }),
             docker,
             inner: Mutex::default(),
@@ -110,13 +134,31 @@ impl Provider {
             inner.provider_id = Some(provider_id.to_string());
             inner.conn = Some(out);
         }
-        if let Err(e) = self.adopt().await {
+        if let Err(e) = self.sync(false).await {
             tracing::error!(error = %e, "cannot find the Workbenches in Docker");
         }
     }
 
     pub fn disconnected(&self) {
-        self.inner.lock().unwrap().conn = None;
+        let mut inner = self.inner.lock().unwrap();
+        inner.conn = None;
+        for agent in inner.agents.values() {
+            agent.detach();
+        }
+    }
+
+    pub fn notification(&self, method: &str, params: &Value) -> bool {
+        if method != "agent/message" {
+            return true;
+        }
+        let Some(id) = params.get("workbenchId").and_then(Value::as_str) else {
+            return true;
+        };
+        let agent = self.inner.lock().unwrap().agents.get(id).cloned();
+        !matches!(
+            agent.map(|agent| agent.deliver(params)),
+            Some(Delivery::OutOfOrder)
+        )
     }
 
     fn notify(&self, method: &str, params: Value) {
@@ -125,53 +167,111 @@ impl Provider {
         }
     }
 
-    async fn adopt(&self) -> Result<(), RpcError> {
+    fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut inner = self.inner.lock().unwrap();
+        Arc::clone(inner.locks.entry(id.to_string()).or_default())
+    }
+
+    async fn sync(&self, refresh: bool) -> Result<(), RpcError> {
         let mut adopted = self.adopted.lock().await;
         let Some(id) = self.inner.lock().unwrap().provider_id.clone() else {
             return Err(RpcError::internal("not initialized"));
         };
-        if adopted.as_deref() == Some(&id) {
+        let first = adopted.as_deref() != Some(&id);
+        if !first && !refresh {
             return Ok(());
         }
+        let known: BTreeSet<String> = self
+            .inner
+            .lock()
+            .unwrap()
+            .workbenches
+            .values()
+            .filter_map(|w| w.container.clone())
+            .collect();
         let found = self.docker.list(&id).await.map_err(RpcError::internal)?;
+        let mut restarted = BTreeMap::new();
+        if first {
+            for f in &found {
+                restarted.insert(
+                    f.container_id.clone(),
+                    self.docker.restart(&f.container_id).await,
+                );
+            }
+        }
         let mut inner = self.inner.lock().unwrap();
-        inner.workbenches.clear();
+        if first {
+            inner.workbenches.clear();
+            for agent in std::mem::take(&mut inner.agents).into_values() {
+                agent.close();
+            }
+        }
+        let present: BTreeSet<&str> = found.iter().map(|f| f.container_id.as_str()).collect();
+        let gone: Vec<String> = inner
+            .workbenches
+            .iter()
+            .filter(|(_, w)| {
+                w.container
+                    .as_ref()
+                    .is_some_and(|c| known.contains(c) && !present.contains(c.as_str()))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            inner.workbenches.remove(&id);
+            if let Some(agent) = inner.agents.remove(&id) {
+                agent.close();
+            }
+        }
         for f in found {
-            let (state, message) = if f.running {
-                (State::Ready, None)
-            } else {
-                (
-                    State::Failed,
-                    Some("The container is not running".to_string()),
-                )
+            let (state, message) = match restarted.remove(&f.container_id) {
+                Some(Err(e)) => (State::Failed, Some(e)),
+                _ if f.running || first => (State::Ready, None),
+                _ => (State::Failed, Some(NOT_RUNNING.to_string())),
             };
-            inner.workbenches.insert(
-                f.workbench_id,
-                Workbench {
-                    offer: f.offer,
-                    state,
-                    message,
-                    container: Some(f.container_id),
-                },
-            );
+            inner.generation += 1;
+            let generation = inner.generation;
+            match inner.workbenches.get_mut(&f.workbench_id) {
+                Some(w) if w.container.as_deref() == Some(&f.container_id) => {
+                    if w.state != State::Creating {
+                        w.state = state;
+                        w.message = message;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    inner.workbenches.insert(
+                        f.workbench_id,
+                        Workbench {
+                            offer: f.offer,
+                            state,
+                            message,
+                            container: Some(f.container_id),
+                            generation,
+                        },
+                    );
+                }
+            }
         }
         *adopted = Some(id);
         Ok(())
     }
 
-    pub async fn handle(self: &Arc<Self>, request: &Request) -> Reply {
+    pub async fn handle(self: &Arc<Self>, request: &Request, out: &Out) -> Reply {
         let params = &request.params;
         match request.method.as_str() {
             "offers/list" => Ok(self.offers_json.clone()).into(),
             "workbench/list" => self.list().await.into(),
             "workbench/create" => self.create(params).await,
             "workbench/destroy" => self.destroy(params).await.into(),
+            "agent/start" => self.start_agent(params).await.into(),
+            "agent/attach" => self.attach(request, out).await,
             _ => Err(RpcError::new(METHOD_NOT_FOUND)).into(),
         }
     }
 
     async fn list(&self) -> Result<Value, RpcError> {
-        self.adopt().await?;
+        self.sync(true).await?;
         let inner = self.inner.lock().unwrap();
         let list: Vec<Value> = inner.workbenches.iter().map(|(id, w)| w.json(id)).collect();
         Ok(json!({ "workbenches": list }))
@@ -181,7 +281,7 @@ impl Provider {
         let prepared = async {
             let id = string_param(params, "workbenchId")?;
             let offer_name = string_param(params, "offer")?;
-            self.adopt().await?;
+            self.sync(false).await?;
             let offer = self
                 .offers
                 .iter()
@@ -194,11 +294,13 @@ impl Provider {
             let used = inner
                 .workbenches
                 .values()
-                .filter(|w| w.offer == offer.name && w.state != State::Failed)
+                .filter(|w| w.offer == offer.name && w.holds_capacity())
                 .count();
             if used >= offer.capacity as usize {
                 return Err(RpcError::new(NO_CAPACITY));
             }
+            inner.generation += 1;
+            let generation = inner.generation;
             inner.workbenches.insert(
                 id.clone(),
                 Workbench {
@@ -206,28 +308,30 @@ impl Provider {
                     state: State::Creating,
                     message: None,
                     container: None,
+                    generation,
                 },
             );
             let provider_id = inner.provider_id.clone().unwrap_or_default();
-            Ok(Some((id, offer.clone(), provider_id)))
+            Ok(Some((id, offer.clone(), provider_id, generation)))
         }
         .await;
         match prepared {
             Err(e) => Err(e).into(),
             Ok(None) => Ok(json!({})).into(),
-            Ok(Some((id, offer, provider_id))) => {
+            Ok(Some((id, offer, provider_id, generation))) => {
                 let provider = Arc::clone(self);
                 Reply {
                     result: Ok(json!({})),
                     after: Some(Box::pin(async move {
-                        provider.provision(id, offer, provider_id).await
+                        provider.provision(id, offer, provider_id, generation).await
                     })),
+                    sent: false,
                 }
             }
         }
     }
 
-    async fn provision(&self, id: String, offer: Offer, provider_id: String) {
+    async fn provision(&self, id: String, offer: Offer, provider_id: String, generation: u64) {
         let spec = ContainerSpec {
             image: offer.image,
             labels: BTreeMap::from([
@@ -239,7 +343,11 @@ impl Provider {
         let outcome = self.docker.create(&spec).await;
         let (changed, orphan) = {
             let mut inner = self.inner.lock().unwrap();
-            match inner.workbenches.get_mut(&id) {
+            match inner
+                .workbenches
+                .get_mut(&id)
+                .filter(|w| w.generation == generation)
+            {
                 None => (None, outcome.ok()),
                 Some(w) => {
                     match outcome {
@@ -267,23 +375,124 @@ impl Provider {
 
     async fn destroy(&self, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "workbenchId")?;
-        self.adopt().await?;
-        let container = {
+        self.sync(false).await?;
+        let lock = self.lock_for(&id);
+        let _exclusive = lock.lock().await;
+        let (container, agent) = {
             let mut inner = self.inner.lock().unwrap();
-            match inner.workbenches.get(&id) {
-                None => return Ok(json!({})),
-                Some(w) if w.container.is_none() => {
-                    inner.workbenches.remove(&id);
-                    return Ok(json!({}));
-                }
-                Some(w) => w.container.clone().unwrap_or_default(),
+            let Some(w) = inner.workbenches.get(&id) else {
+                return Ok(json!({}));
+            };
+            let container = w.container.clone();
+            if container.is_none() {
+                inner.workbenches.remove(&id);
+            }
+            (container, inner.agents.remove(&id))
+        };
+        if let Some(agent) = agent {
+            agent.close();
+        }
+        if let Some(container) = container {
+            self.docker
+                .remove(&container)
+                .await
+                .map_err(RpcError::internal)?;
+            self.inner.lock().unwrap().workbenches.remove(&id);
+        }
+        Ok(json!({}))
+    }
+
+    async fn start_agent(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
+        let id = string_param(params, "workbenchId")?;
+        let harness_name = string_param(params, "harness")?;
+        self.sync(false).await?;
+        let lock = self.lock_for(&id);
+        let _exclusive = lock.lock().await;
+        let container = {
+            let inner = self.inner.lock().unwrap();
+            let workbench = inner
+                .workbenches
+                .get(&id)
+                .ok_or(RpcError::new(UNKNOWN_WORKBENCH))?;
+            if inner.agents.contains_key(&id) {
+                return Ok(json!({}));
+            }
+            match (&workbench.state, &workbench.container) {
+                (State::Ready, Some(container)) => container.clone(),
+                _ => return Err(RpcError::internal("The Workbench is not ready")),
             }
         };
-        self.docker
-            .remove(&container)
-            .await
-            .map_err(RpcError::internal)?;
-        self.inner.lock().unwrap().workbenches.remove(&id);
+        let harness = self
+            .harnesses
+            .get(&harness_name)
+            .ok_or(RpcError::new(UNSUPPORTED_HARNESS))?;
+        let env = match &harness.env_file {
+            Some(path) => read_env_file(path).map_err(RpcError::internal)?,
+            None => Vec::new(),
+        };
+        let spec = ExecSpec {
+            container_id: container,
+            command: harness.command.clone(),
+            env,
+        };
+        let process = self.docker.exec(&spec).await.map_err(RpcError::internal)?;
+        let provider = Arc::clone(self);
+        let workbench_id = id.clone();
+        let lost = Arc::new(move || {
+            let provider = Arc::clone(&provider);
+            let id = workbench_id.clone();
+            tokio::spawn(async move { provider.lose_agent(&id).await });
+        });
+        let agent = Agent::start(id.clone(), process, self.limits, lost);
+        self.inner.lock().unwrap().agents.insert(id, agent);
         Ok(json!({}))
+    }
+
+    async fn lose_agent(&self, id: &str) {
+        let lock = self.lock_for(id);
+        let _exclusive = lock.lock().await;
+        let (agent, container) = {
+            let mut inner = self.inner.lock().unwrap();
+            let container = inner.workbenches.get(id).and_then(|w| w.container.clone());
+            (inner.agents.remove(id), container)
+        };
+        let Some(agent) = agent else { return };
+        tracing::warn!(workbench = %id, "the agent was lost; restarting the container to end what is left");
+        if let Some(container) = container
+            && let Err(e) = self.docker.restart(&container).await
+        {
+            tracing::error!(workbench = %id, error = %e, "cannot restart the container");
+        }
+        agent.gone();
+    }
+
+    async fn attach(&self, request: &Request, out: &Out) -> Reply {
+        let params = &request.params;
+        let prepared = (|| {
+            let id = string_param(params, "workbenchId")?;
+            let last = params
+                .get("lastReceived")
+                .and_then(Value::as_u64)
+                .ok_or(RpcError::new(INVALID_PARAMS))?;
+            let inner = self.inner.lock().unwrap();
+            if !inner.workbenches.contains_key(&id) {
+                return Err(RpcError::new(UNKNOWN_WORKBENCH));
+            }
+            let agent = inner
+                .agents
+                .get(&id)
+                .cloned()
+                .ok_or(RpcError::new(UNKNOWN_AGENT))?;
+            Ok((agent, last))
+        })();
+        let result = prepared.and_then(|(agent, last)| agent.attach(&request.id, out, last));
+        match result {
+            Ok(()) => Reply {
+                result: Ok(Value::Null),
+                after: None,
+                sent: true,
+            },
+            Err(e) => Err(e).into(),
+        }
     }
 }

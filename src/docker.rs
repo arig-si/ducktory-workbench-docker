@@ -1,13 +1,21 @@
 use std::collections::{BTreeMap, HashMap};
 
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
 use async_trait::async_trait;
+use bollard::container::LogOutput;
 use bollard::errors::Error as BollardError;
+use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptionsBuilder, InspectImageOptions,
-    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
+    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder, RestartContainerOptions,
 };
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use tokio::io::AsyncWrite;
 
 pub const PROVIDER_LABEL: &str = "si.arig.ducktory.workbench-provider";
 pub const WORKBENCH_LABEL: &str = "si.arig.ducktory.workbench-id";
@@ -27,12 +35,35 @@ pub struct Found {
     pub running: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecSpec {
+    pub container_id: String,
+    pub command: Vec<String>,
+    pub env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Exit {
+    Gone(Option<i64>),
+    Running,
+}
+
+pub struct Process {
+    pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
+    pub stdout: BoxStream<'static, Result<Vec<u8>, String>>,
+    pub exit: Pin<Box<dyn Future<Output = Exit> + Send>>,
+}
+
 #[async_trait]
 pub trait Docker: Send + Sync {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, String>;
     async fn list(&self, provider: &str) -> Result<Vec<Found>, String>;
     async fn remove(&self, container_id: &str) -> Result<(), String>;
+    async fn restart(&self, container_id: &str) -> Result<(), String>;
+    async fn exec(&self, spec: &ExecSpec) -> Result<Process, String>;
 }
+
+const MAX_FRAME: usize = 16 << 20;
 
 pub struct Engine {
     docker: bollard::Docker,
@@ -149,5 +180,74 @@ impl Docker for Engine {
             }) => Ok(()),
             Err(e) => Err(describe(e)),
         }
+    }
+
+    async fn restart(&self, container_id: &str) -> Result<(), String> {
+        self.docker
+            .restart_container(container_id, None::<RestartContainerOptions>)
+            .await
+            .map_err(describe)
+    }
+
+    async fn exec(&self, spec: &ExecSpec) -> Result<Process, String> {
+        let options = CreateExecOptions {
+            attach_stdin: Some(true),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            tty: Some(false),
+            env: Some(spec.env.clone()),
+            cmd: Some(spec.command.clone()),
+            ..Default::default()
+        };
+        let created = self
+            .docker
+            .create_exec(&spec.container_id, options)
+            .await
+            .map_err(describe)?;
+        let start = StartExecOptions {
+            detach: false,
+            tty: false,
+            output_capacity: Some(MAX_FRAME),
+        };
+        let started = self
+            .docker
+            .start_exec(&created.id, Some(start))
+            .await
+            .map_err(describe)?;
+        let StartExecResults::Attached { output, input } = started else {
+            return Err("Docker did not attach to the process".into());
+        };
+        let stdout = output
+            .filter_map(|frame| async move {
+                match frame {
+                    Ok(LogOutput::StdOut { message }) => Some(Ok(message.to_vec())),
+                    Ok(LogOutput::StdErr { message }) => {
+                        tracing::debug!(stderr = %String::from_utf8_lossy(&message), "the agent wrote to stderr");
+                        None
+                    }
+                    Ok(_) => None,
+                    Err(e) => Some(Err(describe(e))),
+                }
+            })
+            .boxed();
+        let docker = self.docker.clone();
+        let exec_id = created.id;
+        let exit = Box::pin(async move {
+            for _ in 0..100 {
+                match docker.inspect_exec(&exec_id).await {
+                    Ok(inspected) if inspected.running == Some(false) => {
+                        return Exit::Gone(inspected.exit_code);
+                    }
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    Err(_) => break,
+                }
+            }
+            Exit::Running
+        });
+        Ok(Process {
+            stdin: input,
+            stdout,
+            exit,
+        })
     }
 }

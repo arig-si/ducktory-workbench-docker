@@ -276,11 +276,13 @@ where
                 let provider = Arc::clone(provider);
                 let out = out.clone();
                 tokio::spawn(async move {
-                    let reply = provider.handle(&request).await;
-                    let _ = out.send(match reply.result {
-                        Ok(result) => rpc::result(&request.id, result),
-                        Err(e) => rpc::error(&request.id, &e),
-                    });
+                    let reply = provider.handle(&request, &out).await;
+                    if !reply.sent {
+                        let _ = out.send(match reply.result {
+                            Ok(result) => rpc::result(&request.id, result),
+                            Err(e) => rpc::error(&request.id, &e),
+                        });
+                    }
                     if let Some(after) = reply.after {
                         tokio::spawn(after);
                     }
@@ -289,6 +291,12 @@ where
             Incoming::Request(request) => {
                 let error = RpcError::new(INVALID_REQUEST).with_data("not initialized");
                 let _ = out.send(rpc::error(&request.id, &error));
+            }
+            Incoming::Notification { method, params } if initialized => {
+                if !provider.notification(&method, &params) {
+                    tracing::warn!("closing the connection so that the next attach starts over");
+                    break closed(initialized);
+                }
             }
             Incoming::Invalid { id, error } => {
                 let _ = out.send(rpc::error(&id, &error));

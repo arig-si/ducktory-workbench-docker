@@ -1,3 +1,4 @@
+mod agent;
 mod config;
 mod docker;
 mod provider;
