@@ -8,4 +8,12 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 - The provider reads its configuration file, connects to Matara with its token, initializes, answers `offers/list` and keeps the connection alive. After a drop it connects again, waiting longer after each failed attempt, as the closing code says. (#2)
 - A Workbench is one container of its offer's image, kept running. `workbench/create` answers at once and `workbench/changed` follows with `ready` or `failed`. `workbench/list` and `workbench/destroy` work, and capacity counts Workbenches. After a restart the provider finds its Workbenches again from Docker's labels. (#3)
+
+### Fixed
+
+- The provider connects over `wss://`; it had no TLS crypto provider. (#6)
+- A connection that the server silently drops is noticed: connecting has a timeout, and 90 seconds without anything from the server end the connection. (#6)
+- A server that accepts the connection and closes it at once no longer gets a reconnect every second; the waiting starts over only after a connection stayed up for a minute, and a `4000` close waits at least one second. (#6)
+- The token no longer reaches the logs, however `DUCKTORY_LOG` is set. (#6)
+- A request before `initialize` is answered, a broken reply from the server is ignored, and an `initialize` error is handled when it arrives. (#6)
 - The repository skeleton: a Rust crate and CI. (#1)
