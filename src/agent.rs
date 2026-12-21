@@ -24,8 +24,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            messages: 10_000,
-            bytes: 64 << 20,
+            messages: 50_000,
+            bytes: 128 << 20,
         }
     }
 }
@@ -98,7 +98,7 @@ pub struct Agent {
     stdin: UnboundedSender<String>,
     lost: Lost,
     lost_once: AtomicBool,
-    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    stop: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 fn client_message(workbench_id: &str, seq: u64, message: &str) -> String {
@@ -235,9 +235,18 @@ impl Agent {
         (self.lost)();
     }
 
-    fn stop_process(&self) {
-        if let Some(stop) = self.stop.lock().unwrap().take() {
-            let _ = stop.send(());
+    fn stop_process(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let stop = self.stop.lock().unwrap().take()?;
+        let (done, ended) = tokio::sync::oneshot::channel();
+        stop.send(done).ok()?;
+        Some(ended)
+    }
+
+    pub async fn close_and_wait(&self) {
+        let ended = self.stop_process();
+        self.mark_closed();
+        if let Some(ended) = ended {
+            let _ = ended.await;
         }
     }
 
@@ -335,6 +344,10 @@ impl Agent {
 
     pub fn close(&self) {
         self.stop_process();
+        self.mark_closed();
+    }
+
+    fn mark_closed(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         state.attached = None;

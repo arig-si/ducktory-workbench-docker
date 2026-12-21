@@ -18,11 +18,11 @@ pub struct Config {
 }
 
 fn default_kept_messages() -> usize {
-    10_000
+    50_000
 }
 
 fn default_kept_mebibytes() -> usize {
-    64
+    128
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -392,9 +392,9 @@ mod kept_tests {
         "matara_url: ws://x\ntoken_file: /t\noffers:\n  - {name: a, capacity: 1, image: i}\n";
 
     #[test]
-    fn the_kept_messages_default_to_ten_thousand_messages_or_64_mebibytes() {
+    fn the_kept_messages_default_to_fifty_thousand_messages_or_128_mebibytes() {
         let config = Config::parse(BASE).unwrap();
-        assert_eq!((config.kept_messages, config.kept_mebibytes), (10_000, 64));
+        assert_eq!((config.kept_messages, config.kept_mebibytes), (50_000, 128));
         let config =
             Config::parse(&format!("{BASE}kept_messages: 50\nkept_mebibytes: 2\n")).unwrap();
         assert_eq!((config.kept_messages, config.kept_mebibytes), (50, 2));

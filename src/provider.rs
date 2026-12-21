@@ -544,7 +544,7 @@ impl Provider {
         let Some(agent) = agent else {
             return Ok(json!({}));
         };
-        agent.close();
+        agent.close_and_wait().await;
         if let Some(container) = container {
             self.docker
                 .restart(&container)

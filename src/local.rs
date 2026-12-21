@@ -60,15 +60,18 @@ pub fn spawn(executable: &Path, env: &[(String, String)]) -> Result<Process, Str
         }
     });
     let (exit_tx, exit_rx) = oneshot::channel();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (stop_tx, stop_rx) = oneshot::channel::<oneshot::Sender<()>>();
     tokio::spawn(async move {
         tokio::select! {
             status = child.wait() => {
                 let code = status.ok().and_then(|s| s.code()).map(i64::from);
                 let _ = exit_tx.send(Exit::Gone(code));
             }
-            _ = stop_rx => {
+            done = stop_rx => {
                 let _ = child.kill().await;
+                if let Ok(done) = done {
+                    let _ = done.send(());
+                }
             }
         }
     });
@@ -100,6 +103,17 @@ pub fn spawn(executable: &Path, env: &[(String, String)]) -> Result<Process, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopping_the_process_is_acknowledged_once_it_is_killed() {
+        let process = spawn(Path::new("/bin/cat"), &[]).unwrap();
+        let (done, ended) = oneshot::channel();
+        process.stop.unwrap().send(done).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn docker_proxy_and_certificate_settings_reach_the_agent_and_nothing_else() {
