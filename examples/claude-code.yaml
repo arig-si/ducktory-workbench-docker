@@ -1,0 +1,11 @@
+matara_url: wss://matara.example.com/workbench-provider/v1/socket
+token_file: /etc/matara/provider-token
+offers:
+  - name: claude-code
+    labels: { os: linux }
+    capacity: 2
+    image: ducktory-workbench-claude-code:local
+harnesses:
+  claude-code:
+    command: [/opt/matara/bin/claude-agent-acp]
+    env_file: /etc/matara/claude.env

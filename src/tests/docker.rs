@@ -217,3 +217,65 @@ async fn a_restarted_provider_leaves_no_old_agent_process_in_the_container() {
         .await;
     task.abort();
 }
+
+#[tokio::test]
+#[ignore = "needs Docker and builds the Claude Code image"]
+async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
+    const TAG: &str = "ducktory-workbench-claude-code:test";
+    let built = std::process::Command::new("docker")
+        .args(["build", "--quiet", "-t", TAG, "images/claude-code"])
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    let provider_id = format!("wprv_testclaude{}", std::process::id());
+    let engine = Arc::new(Engine::connect().unwrap());
+    let _cleanup = Cleanup(engine.clone(), provider_id.clone());
+    let (server, task, _dir) = super::launch_on(
+        super::server::Server::start().await,
+        None,
+        super::timing(),
+        "real-claude",
+        "t",
+        engine.clone(),
+        crate::agent::Limits::default(),
+        "[/opt/matara/bin/claude-agent-acp]",
+        TAG,
+    )
+    .await;
+    let mut conn = server.accept().await;
+    conn.initialize_as(&provider_id).await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    let w = changed(&mut conn).await;
+    assert_eq!(w["state"], "ready", "{w}");
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call(
+        "agent/attach",
+        json!({"workbenchId": "wb_1", "lastReceived": 0}),
+    )
+    .await;
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}}});
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": initialize.to_string()}),
+    )
+    .await;
+    let reply = conn.recv_json().await;
+    assert_eq!(reply["method"], "client/message", "{reply}");
+    let answer: serde_json::Value =
+        serde_json::from_str(reply["params"]["message"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["id"], 0);
+    assert_eq!(
+        answer["result"]["agentCapabilities"]["mcpCapabilities"]["acp"], true,
+        "{answer}"
+    );
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    task.abort();
+}

@@ -109,6 +109,7 @@ async fn launch_with(
         docker,
         limits,
         command,
+        "alpine:3",
     )
     .await
 }
@@ -123,6 +124,7 @@ async fn launch_on(
     docker: Arc<dyn Docker>,
     limits: Limits,
     command: &str,
+    image: &str,
 ) -> (Server, JoinHandle<Result<(), String>>, tempfile_dir::Dir) {
     let dir = tempfile_dir::Dir::new(name);
     let token_file = dir.0.join("token");
@@ -130,9 +132,10 @@ async fn launch_on(
     let env_file = dir.0.join("agent.env");
     std::fs::write(&env_file, "MODEL_KEY=sk-test\n").unwrap();
     let config = Config::parse(&format!(
-        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: alpine:3}}\nharnesses:\n  echo:\n    command: {}\n    env_file: {}\n",
+        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: {}}}\nharnesses:\n  echo:\n    command: {}\n    env_file: {}\n",
         server.url,
         token_file.display(),
+        image,
         command,
         env_file.display()
     ))
@@ -918,6 +921,7 @@ async fn launch_plain(
         docker,
         Limits::default(),
         "[/bin/agent, --acp]",
+        "alpine:3",
     )
     .await
 }
