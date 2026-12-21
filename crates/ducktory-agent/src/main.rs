@@ -4,24 +4,25 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Cost,
-            InitializeRequest, InitializeResponse, McpCapabilities, McpServer, McpServerAcpId,
-            NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-            ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigKind,
-            SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-            SessionConfigSelect, SessionConfigSelectOption, SessionId, SessionNotification,
-            SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
-            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-            SystemPrompt, SystemPromptMode, TextContent, UsageUpdate,
+            AgentCapabilities, CancelNotification, ContentBlock, Cost, InitializeRequest,
+            InitializeResponse, McpCapabilities, McpServer, McpServerAcpId, NewSessionRequest,
+            NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
+            ResumeSessionResponse, SessionCapabilities, SessionConfigKind, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelect,
+            SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
+            SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+            SetSessionConfigOptionResponse, StopReason, SystemPrompt, SystemPromptMode,
+            UsageUpdate,
         },
     },
 };
 use std::{sync::Arc, sync::Mutex as StdMutex};
 use strands::{
-    AfterModelCallEvent, InvokeLimits, InvokeOptions,
+    AfterModelCallEvent, AgentStreamEvent, CancelOptions, InvokeLimits, InvokeOptions,
     context_manager::ContextManagerStrategy,
     models::openai::{OpenAIApi, OpenAIClientConfig, OpenAIModel},
     models::streaming::Usage as ModelUsage,
+    vended_plugins::todos::Todos,
 };
 use tokio::sync::{Mutex, watch};
 
@@ -29,13 +30,18 @@ mod container;
 mod cost;
 mod error;
 mod mcp;
+mod progress;
 mod session;
 mod settings;
 mod tools;
 
+use futures_util::StreamExt;
+use progress::{Progress, Stop};
 use settings::{Api, Settings};
+use std::time::Duration;
 
 const MODEL_OPTION: &str = "model";
+const STOP_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(PartialEq)]
 enum Phase {
@@ -86,6 +92,7 @@ async fn build_agent(
     let mut agent = strands::Agent::builder()
         .model(model)
         .context_manager(ContextManagerStrategy::Auto)
+        .plugins([Todos::default()])
         .session_manager(session::manager(
             &settings.data_dir.join(session::FOLDER),
             session_id,
@@ -162,7 +169,7 @@ fn model_option(settings: &Settings, current: &str) -> SessionConfigOption {
 }
 
 enum Ended {
-    Answered(String, Box<PromptResponse>),
+    Answered(Box<PromptResponse>),
     Cancelled,
 }
 
@@ -216,29 +223,67 @@ async fn run(
                 .map_err(strands::Error::other)
         },
     );
-    let result = tokio::select! {
-        result = tokio::time::timeout(settings.turn_timeout, agent.invoke_with(prompt, options)) => result,
-        _ = cancelled.changed() => {
-            hook.remove();
-            return Ok(Ended::Cancelled);
+    let cancel = agent.cancel_handle();
+    let mut stream = agent.stream_with(prompt, options);
+    let deadline = tokio::time::sleep(settings.turn_timeout);
+    tokio::pin!(deadline);
+    let mut stopping: Option<Stop> = None;
+    let mut give_up: Option<tokio::time::Instant> = None;
+    let mut progress = Progress::default();
+    let mut failure = None;
+    let mut result = None;
+    loop {
+        tokio::select! {
+            item = stream.next() => match item {
+                None => break,
+                Some(Err(e)) => {
+                    failure = Some(e);
+                    break;
+                }
+                Some(Ok(AgentStreamEvent::AgentResult(answer))) => result = Some(answer),
+                Some(Ok(event)) => progress.report(&cx, &session, event),
+            },
+            _ = &mut deadline, if stopping.is_none() => {
+                stopping = Some(Stop::TimedOut);
+                give_up = Some(tokio::time::Instant::now() + STOP_GRACE);
+                cancel.cancel(CancelOptions::builder().message("The Turn took too long").build());
+            }
+            _ = cancelled.changed(), if stopping.is_none() => {
+                stopping = Some(Stop::Cancelled);
+                give_up = Some(tokio::time::Instant::now() + STOP_GRACE);
+                cancel.cancel(CancelOptions::default());
+            }
+            _ = async { tokio::time::sleep_until(give_up.expect("armed")).await }, if give_up.is_some() => break,
         }
-    };
+    }
+    drop(stream);
     hook.remove();
     let key = &settings.api_key;
-    let answer = match result {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(strands::Error::ModelThrottled(error))) => {
-            eprintln!("Model rate limit: {}", error.message);
-            return Err(error::rate_limit(&error.message));
-        }
-        Ok(Err(e)) => return Err(error::failure("The model call failed", &e.to_string(), key)),
-        Err(_) => {
+    match stopping {
+        Some(Stop::Cancelled) => return Ok(Ended::Cancelled),
+        Some(Stop::TimedOut) => {
             return Err(error::failure(
                 "The Turn took too long",
                 &format!(
                     "no answer within {} seconds",
                     settings.turn_timeout.as_secs()
                 ),
+                key,
+            ));
+        }
+        None => {}
+    }
+    let answer = match (failure, result) {
+        (Some(strands::Error::ModelThrottled(error)), _) => {
+            eprintln!("Model rate limit: {}", error.message);
+            return Err(error::rate_limit(&error.message));
+        }
+        (Some(e), _) => return Err(error::failure("The model call failed", &e.to_string(), key)),
+        (None, Some(answer)) => answer,
+        (None, None) => {
+            return Err(error::failure(
+                "The model call failed",
+                "the agent ended without an answer",
                 key,
             ));
         }
@@ -260,7 +305,7 @@ async fn run(
     {
         response = response.usage(usage);
     }
-    Ok(Ended::Answered(answer.to_string(), Box::new(response)))
+    Ok(Ended::Answered(Box::new(response)))
 }
 
 #[tokio::main]
@@ -462,7 +507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &mut cancelled,
                         )
                         .await;
-                        if !matches!(ended, Ok(Ended::Answered(..))) {
+                        if !matches!(ended, Ok(Ended::Answered(..) | Ended::Cancelled)) {
                             agent.messages_mut().truncate(history);
                             save(&agent).await;
                         }
@@ -479,17 +524,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     drop(slot);
                     match outcome {
-                        Ok(Ended::Answered(text, response)) => {
-                            if !text.trim().is_empty() {
-                                cx.send_notification(SessionNotification::new(
-                                    r.session_id,
-                                    SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                        ContentBlock::Text(TextContent::new(text)),
-                                    )),
-                                ))?;
-                            }
-                            responder.respond(*response)
-                        }
+                        Ok(Ended::Answered(response)) => responder.respond(*response),
                         Ok(Ended::Cancelled) => {
                             responder.respond(PromptResponse::new(StopReason::Cancelled))
                         }

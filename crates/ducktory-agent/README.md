@@ -16,6 +16,12 @@ Each command is tagged with an environment variable, and killing finds the proce
 
 Output keeps its first and last 64 KiB per stream and says how much was cut; a long result is cut again for the model, see below. The tools of MCP servers come on top of these; one that has the name of an own tool, or an unusable name, fails the prompt with the reason (the session stays usable), and every page of `tools/list` is read.
 
+## Progress and the todo list
+
+While a Turn runs the agent sends standard `session/update`s: `agent_message_chunk` for the model's text as it streams, `tool_call` (`in_progress`, with the input) when a tool starts and `tool_call_update` (`completed` or `failed`, with the output, cut at 8 KiB) when it ends. Tools of MCP servers are reported the same way.
+
+The agent has Strands' `todo_write` tool, with its reminders, so the model keeps a task list on long work. Each `todo_write` also goes out as an ACP `plan` update. The list is saved with the session.
+
 ## Sessions
 
 `session/new` answers with a session id the agent made up. After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in the `sessions` folder of `DUCKTORY_DATA_DIR`. A new process answers `initialize` with `sessionCapabilities.resume` and `session/resume` loads that session: the history and the running cost go on where they stopped, nothing is replayed, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
@@ -28,7 +34,7 @@ Strands' automatic context management keeps the history within the model's conte
 
 `session/new` offers one `select` option, category `model`, with the configured models; the first is the default. `session/set_config_option` changes it until the first prompt. A value that is not offered is refused.
 
-`session/cancel` ends the running Turn with the stop reason `cancelled`, and the Turn leaves nothing in the history. An error from the model, the call limit or the timeout is the ACP error's message (without the API key) and is written to stderr.
+`session/cancel` asks Strands to cancel the running Turn. A running `shell` command or MCP call ends at once (the command is killed), and the Turn answers with the stop reason `cancelled`. The history keeps the prompt, what was done and a "Cancelled by user" message, so the model knows on the next prompt. If the Turn has not ended 15 seconds after the cancel, the agent stops waiting for it. An error from the model, the call limit or the timeout is the ACP error's message (without the API key) and is written to stderr.
 
 After each model call the agent sends `session/update` `usage_update` with `used` (the input tokens of that call), `size` 0 (the context window is not known) and `cost.amount`, the session's running cost in USD, from the model's prices. A model without `input` and `output` prices reports no cost. The turn's token usage is also in the prompt response.
 
