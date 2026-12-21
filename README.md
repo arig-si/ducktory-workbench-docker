@@ -21,7 +21,7 @@ It connects out to Matara over a WebSocket and speaks the [Workbench Provider pr
 matara_url: wss://matara.example.com/workbench-provider/v1/socket
 token_file: /etc/matara/provider-token
 offers:
-  - name: general
+  - name: matara-workbench
     labels: { os: linux }
     capacity: 4
     image: ghcr.io/arig-si/matara-workbench:latest
@@ -63,7 +63,7 @@ harnesses:
 
 | Key | Meaning |
 | --- | --- |
-| `env_file` | Required. The agent's environment, such as `DUCKTORY_API_KEY`. The agent gets nothing else from the provider's environment but the `DOCKER_*` variables. |
+| `env_file` | Required. The agent's environment, such as `DUCKTORY_API_KEY`. The agent gets nothing else from the provider's environment but `DOCKER_HOST`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY`, `DOCKER_API_VERSION`, `DUCKTORY_LOG`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, in upper and lower case). |
 | `base_url` | The OpenAI-compatible API, version included. |
 | `api` | Optional. `responses` (default) or `chat`: which OpenAI API the agent calls. Many compatible servers offer only `chat`. |
 | `models` | The models Matara can choose from; the first is the default. A price is USD per million tokens (`input`, `output`, `cached_read`, `cached_write`); a model without prices reports no cost. `context_window` is the model's context size in tokens; without it the agent uses what it knows of the model, or a default, to decide when to summarize. |
