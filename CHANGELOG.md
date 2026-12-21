@@ -18,6 +18,8 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Fixed
 
+- `agent/start` starts a new agent when the last one has exited, and ends what it left in the container; before, it answered `{}` and started nothing. (#12)
+- The Ducktory agent gets the proxy and certificate variables of the provider (`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_DIR` and the like). A missing `ducktory-agent` executable stops the provider at startup, a missing `DUCKTORY_API_KEY` fails `agent/start`, both with a clear message in the log, and the agent's stderr is logged as a warning. (#12)
 - The provider connects over `wss://`; it had no TLS crypto provider. (#6)
 - A connection that the server silently drops is noticed: connecting has a timeout, and 90 seconds without anything from the server end the connection. (#6)
 - A server that accepts the connection and closes it at once no longer gets a reconnect every second; the waiting starts over only after a connection stayed up for a minute, and a `4000` close waits at least one second. (#6)

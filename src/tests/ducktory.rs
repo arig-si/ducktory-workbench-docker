@@ -87,3 +87,48 @@ async fn destroying_the_workbench_stops_the_ducktory_agent() {
     }
     panic!("the agent is still running");
 }
+
+#[tokio::test]
+async fn an_agent_that_exited_is_replaced_and_what_it_left_in_the_container_is_ended() {
+    let run = start("exited-replaced", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let start_echo = json!({"workbenchId": "wb_1", "harness": "echo"});
+    conn.call("agent/start", start_echo.clone()).await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.finish(0, Some(3));
+    let exited = conn.recv_json().await;
+    assert_eq!(exited["method"], "agent/exited");
+    assert!(run.docker.restarts.lock().unwrap().is_empty());
+
+    let answer = conn.call("agent/start", start_echo.clone()).await;
+    assert_eq!(answer["result"], json!({}));
+    assert_eq!(run.docker.execs.lock().unwrap().len(), 2);
+    assert_eq!(run.docker.restarts.lock().unwrap().len(), 1);
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+    let again = conn.call("agent/start", start_echo).await;
+    assert_eq!(again["result"], json!({}));
+    assert_eq!(run.docker.execs.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn the_ducktory_agent_needs_an_api_key_and_says_so() {
+    let dir = std::env::temp_dir().join(format!("ducktory-nokey-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let env_file = dir.join("d.env");
+    std::fs::write(&env_file, "OTHER=1\n").unwrap();
+    let config = crate::config::Config::parse(&format!(
+        "matara_url: ws://x\ntoken_file: /t\noffers:\n  - {{name: a, capacity: 1, image: i}}\nharnesses:\n  ducktory:\n    env_file: {}\n    base_url: http://m/v1\n    models: [m]\n",
+        env_file.display()
+    ))
+    .unwrap();
+    let error = crate::provider::ducktory_env(config.harnesses.ducktory.as_ref().unwrap(), "c")
+        .unwrap_err();
+    assert!(
+        error.contains("DUCKTORY_API_KEY") && error.contains("d.env"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

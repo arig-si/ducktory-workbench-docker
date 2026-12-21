@@ -1,6 +1,7 @@
 mod docker;
 mod ducktory;
 mod fake_docker;
+mod real_agent;
 mod server;
 
 use std::sync::Arc;

@@ -16,6 +16,16 @@ const DEFAULT_CONFIG: &str = "/etc/matara/workbench-provider.yaml";
 const AGENT_EXECUTABLE: &str = "ducktory-agent";
 const AGENT_EXECUTABLE_VARIABLE: &str = "DUCKTORY_AGENT";
 
+fn check_executable(config: &config::Config, executable: &std::path::Path) -> Result<(), String> {
+    if config.harnesses.ducktory.is_some() && !executable.is_file() {
+        return Err(format!(
+            "harnesses.ducktory is configured but {} is not a file; put ducktory-agent beside the provider or set {AGENT_EXECUTABLE_VARIABLE}",
+            executable.display()
+        ));
+    }
+    Ok(())
+}
+
 fn agent_executable() -> PathBuf {
     if let Some(path) = std::env::var_os(AGENT_EXECUTABLE_VARIABLE) {
         return PathBuf::from(path);
@@ -61,8 +71,13 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let provider =
-        provider::Provider::new(&config, std::sync::Arc::new(engine), agent_executable());
+    let executable = agent_executable();
+    if let Err(e) = check_executable(&config, &executable) {
+        tracing::error!("{e}");
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    let provider = provider::Provider::new(&config, std::sync::Arc::new(engine), executable);
     let run = socket::run(
         provider,
         socket::Settings {
@@ -80,5 +95,27 @@ async fn main() {
             }
         }
         _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    const WITH_DUCKTORY: &str = "matara_url: ws://x\ntoken_file: /t\noffers:\n  - {name: a, capacity: 1, image: i}\nharnesses:\n  ducktory:\n    env_file: /e\n    base_url: http://m/v1\n    models: [m]\n";
+
+    #[test]
+    fn a_configured_ducktory_harness_needs_its_executable_at_startup() {
+        let with = config::Config::parse(WITH_DUCKTORY).unwrap();
+        let error =
+            check_executable(&with, std::path::Path::new("/nope/ducktory-agent")).unwrap_err();
+        assert!(error.contains("/nope/ducktory-agent") && error.contains("DUCKTORY_AGENT"));
+        assert!(check_executable(&with, &std::env::current_exe().unwrap()).is_ok());
+        let without = config::Config::parse(&WITH_DUCKTORY.replace("ducktory:", "other:").replace(
+            "    env_file: /e\n    base_url: http://m/v1\n    models: [m]\n",
+            "    command: [x]\n",
+        ))
+        .unwrap();
+        assert!(check_executable(&without, std::path::Path::new("/nope")).is_ok());
     }
 }
