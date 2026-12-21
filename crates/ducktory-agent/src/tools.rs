@@ -7,6 +7,10 @@ use crate::container::{Output, Runner};
 
 const DEFAULT_SECONDS: u64 = 600;
 const MAX_SECONDS: u64 = 3600;
+const READ_SECONDS: u64 = 120;
+const DEFAULT_LENGTH: u64 = 128 * 1024;
+const MAX_LENGTH: u64 = 512 * 1024;
+pub const RESERVED: [&str; 3] = ["shell", "read", "write"];
 
 pub struct Workbench {
     pub container: Arc<dyn Runner>,
@@ -16,21 +20,25 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn describe(output: &Output) -> String {
+fn describe(output: &Output, seconds: u64) -> String {
     let mut parts = Vec::new();
+    if output.timed_out {
+        parts.push(format!(
+            "The command was still running after {seconds} seconds and was killed. What it wrote until then:"
+        ));
+    }
     if !output.stdout.is_empty() {
         parts.push(text(&output.stdout));
     }
     if !output.stderr.is_empty() {
         parts.push(format!("stderr:\n{}", text(&output.stderr)));
     }
-    if output.truncated {
-        parts.push("(the output was cut)".to_string());
-    }
-    match output.exit_code {
-        Some(0) => {}
-        Some(code) => parts.push(format!("exit code {code}")),
-        None => parts.push("exit code unknown".to_string()),
+    if !output.timed_out {
+        match output.exit_code {
+            Some(0) => {}
+            Some(code) => parts.push(format!("exit code {code}")),
+            None => parts.push("The exit code could not be read.".to_string()),
+        }
     }
     parts.join("\n")
 }
@@ -52,7 +60,7 @@ impl Workbench {
 
 #[tools]
 impl Workbench {
-    /// Run a shell command with sh -c in /workspace of the Workbench. Returns what it wrote and its exit code. A command that runs longer than timeout_seconds (default 600, at most 3600) is abandoned.
+    /// Run a shell command with sh -c in /workspace of the Workbench. Returns what it wrote and its exit code. The answer returns when the command itself ends, even if it left a process in the background. A command that runs longer than timeout_seconds (default 600, at most 3600) is killed.
     #[tool]
     pub async fn shell(
         &self,
@@ -63,7 +71,7 @@ impl Workbench {
             .unwrap_or(DEFAULT_SECONDS)
             .clamp(1, MAX_SECONDS);
         let output = self.run(&["sh", "-c", &command], None, seconds).await?;
-        let described = describe(&output);
+        let described = describe(&output, seconds);
         Ok(if described.is_empty() {
             "(no output)".to_string()
         } else {
@@ -71,18 +79,51 @@ impl Workbench {
         })
     }
 
-    /// Read a file of the Workbench as UTF-8 text. A relative path starts in /workspace.
+    /// Read a file of the Workbench as UTF-8 text, from byte offset (default 0) for at most length bytes (default 131072, at most 524288). A relative path starts in /workspace. When the file has more, the answer says so and where to continue.
     #[tool]
-    pub async fn read(&self, path: String) -> Result<String, ToolError> {
+    pub async fn read(
+        &self,
+        path: String,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) -> Result<String, ToolError> {
+        let offset = offset.unwrap_or(0);
+        let length = length.unwrap_or(DEFAULT_LENGTH).clamp(1, MAX_LENGTH);
+        let script = "size=$(wc -c < \"$1\") || exit 1; echo \"$size\"; tail -c +$(( $2 + 1 )) -- \"$1\" | head -c \"$3\"";
         let output = self
-            .run(&["cat", "--", &path], None, DEFAULT_SECONDS)
+            .run(
+                &[
+                    "sh",
+                    "-c",
+                    script,
+                    "sh",
+                    &path,
+                    &offset.to_string(),
+                    &length.to_string(),
+                ],
+                None,
+                READ_SECONDS,
+            )
             .await?;
         if output.exit_code != Some(0) {
-            return Err(ToolError::msg(describe(&output)));
+            return Err(ToolError::msg(describe(&output, READ_SECONDS)));
         }
-        let mut content = text(&output.stdout);
-        if output.truncated {
-            content.push_str("\n(the file was cut)");
+        let split = output
+            .stdout
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or_else(|| ToolError::msg("unexpected answer while reading"))?;
+        let size: u64 = text(&output.stdout[..split])
+            .trim()
+            .parse()
+            .map_err(|_| ToolError::msg("unexpected answer while reading"))?;
+        let body = &output.stdout[split + 1..];
+        let mut content = text(body);
+        let end = offset + body.len() as u64;
+        if end < size {
+            content.push_str(&format!(
+                "\n[showing bytes {offset} to {end} of {size}; continue with offset {end}]"
+            ));
         }
         Ok(content)
     }
@@ -95,11 +136,14 @@ impl Workbench {
             .run(
                 &["sh", "-c", script, "sh", &path],
                 Some(content.clone().into_bytes()),
-                DEFAULT_SECONDS,
+                READ_SECONDS,
             )
             .await?;
         if output.exit_code != Some(0) {
-            return Err(ToolError::msg(describe(&output)));
+            return Err(ToolError::msg(describe(&output, READ_SECONDS)));
+        }
+        if let Some(error) = &output.write_error {
+            return Err(ToolError::msg(format!("Writing failed: {error}")));
         }
         Ok(format!("Wrote {} bytes to {path}", content.len()))
     }
@@ -149,8 +193,8 @@ mod tests {
         Output {
             stdout: stdout.into(),
             stderr: stderr.into(),
-            truncated: false,
             exit_code: Some(code),
+            ..Default::default()
         }
     }
 
@@ -176,12 +220,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_is_read_and_a_failed_read_is_an_error() {
-        let (bench, fake) = bench(done("hello", "", 0));
-        assert_eq!(bench.read("a/b.txt".into()).await.unwrap(), "hello");
-        assert_eq!(fake.calls.lock().unwrap()[0].0, ["cat", "--", "a/b.txt"]);
-        *fake.answer.lock().unwrap() = done("", "cat: nope: No such file or directory\n", 1);
-        let error = bench.read("nope".into()).await.unwrap_err();
+    async fn a_command_that_timed_out_says_so_and_keeps_its_output() {
+        let (bench, _) = bench(Output {
+            stdout: "partial\n".into(),
+            timed_out: true,
+            ..Default::default()
+        });
+        let answer = bench.shell("sleep 99".into(), Some(5)).await.unwrap();
+        assert!(answer.contains("still running after 5 seconds and was killed"));
+        assert!(answer.contains("partial"));
+        assert!(!answer.contains("exit code"));
+    }
+
+    #[tokio::test]
+    async fn a_file_is_read_in_a_window_and_the_answer_says_where_to_continue() {
+        let (bench, fake) = bench(done("1000\nhello", "", 0));
+        let answer = bench
+            .read("a/b.txt".into(), Some(10), Some(5))
+            .await
+            .unwrap();
+        assert!(answer.starts_with("hello\n[showing bytes 10 to 15 of 1000"));
+        assert!(answer.contains("continue with offset 15"));
+        {
+            let calls = fake.calls.lock().unwrap();
+            assert_eq!(calls[0].0[3..], ["sh", "a/b.txt", "10", "5"]);
+        }
+        *fake.answer.lock().unwrap() = done("5\nhello", "", 0);
+        assert_eq!(bench.read("f".into(), None, None).await.unwrap(), "hello");
+        *fake.answer.lock().unwrap() = done("", "wc: nope: No such file or directory\n", 1);
+        let error = bench.read("nope".into(), None, None).await.unwrap_err();
         assert!(error.to_string().contains("No such file"));
     }
 
@@ -201,5 +268,18 @@ mod tests {
         assert_eq!(calls[0].0[3..], ["sh", "dir/f.txt"]);
         assert_eq!(calls[0].1.as_deref(), Some(content.as_bytes()));
         assert!(!calls[0].0[2].contains("f.txt"));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_the_shell_refused_reports_its_error_not_the_broken_pipe() {
+        let (bench, _) = bench(Output {
+            stderr: "sh: can't create /ro/f: Read-only file system\n".into(),
+            exit_code: Some(1),
+            write_error: Some("Broken pipe".into()),
+            ..Default::default()
+        });
+        let error = bench.write("/ro/f".into(), "x".into()).await.unwrap_err();
+        assert!(error.to_string().contains("Read-only"));
+        assert!(!error.to_string().contains("Broken pipe"));
     }
 }

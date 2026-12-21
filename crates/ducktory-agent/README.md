@@ -8,17 +8,21 @@ It declares `agentCapabilities.mcpCapabilities.acp` and accepts only `acp` MCP s
 
 The agent's own tools act in the Workbench's container, through the Docker API (`DOCKER_HOST` is honored), with `/workspace` as the working directory:
 
-- `shell(command, timeout_seconds?)` runs `sh -c`; the answer has stdout, stderr and a non-zero exit code. A command still running after the timeout (default 600 s, at most 3600 s) is abandoned, not killed.
-- `read(path)` returns a UTF-8 file.
-- `write(path, content)` replaces a file and makes missing directories. The content goes through stdin, so its size and characters do not matter.
+- `shell(command, timeout_seconds?)` runs `sh -c` and returns when the command itself ends, even if it left a process in the background. A command still running after the timeout (default 600 s, at most 3600 s) is killed, with its children, and what it wrote is returned with a note. The answer has stdout, stderr and a non-zero exit code.
+- `read(path, offset?, length?)` returns a window of a UTF-8 file (default 128 KiB from byte 0, at most 512 KiB), and says where to continue when the file has more.
+- `write(path, content)` replaces a file and makes missing directories. The content goes through stdin, so its size and characters do not matter; a refused write reports the shell's error.
 
-Output is cut at 256 KiB per stream. The tools of MCP servers come on top of these.
+Each command is tagged with an environment variable, and killing finds the processes by it in `/proc`, so the image needs `sh`, `tr` and `grep`. A cancelled Turn (`session/cancel`) or a lost connection kills what the Turn started the same way.
+
+Output keeps its first and last 64 KiB per stream and says how much was cut. The tools of MCP servers come on top of these; one that has the name of an own tool, or an unusable name, fails the prompt with the reason (the session stays usable), and every page of `tools/list` is read.
 
 ## Model and cost
 
 `session/new` offers one `select` option, category `model`, with the configured models; the first is the default. `session/set_config_option` changes it until the first prompt. A value that is not offered is refused.
 
-After each model call the agent sends `session/update` `usage_update` with `cost.amount`, the session's running cost in USD, from the model's prices. A model without `input` and `output` prices reports no cost. The turn's token usage is also in the prompt response.
+`session/cancel` ends the running Turn with the stop reason `cancelled`, and the Turn leaves nothing in the history. An error from the model, the call limit or the timeout is the ACP error's message (without the API key) and is written to stderr.
+
+After each model call the agent sends `session/update` `usage_update` with `used` (the input tokens of that call), `size` 0 (the context window is not known) and `cost.amount`, the session's running cost in USD, from the model's prices. A model without `input` and `output` prices reports no cost. The turn's token usage is also in the prompt response.
 
 A Turn ends with an error after `DUCKTORY_MAX_MODEL_CALLS` model calls or `DUCKTORY_TURN_TIMEOUT_SECONDS` seconds.
 
