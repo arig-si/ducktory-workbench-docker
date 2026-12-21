@@ -1,5 +1,20 @@
 use agent_client_protocol::Error;
 
+pub fn failure(what: &str, detail: &str, secret: &str) -> Error {
+    let mut detail = detail.replace(secret, "[key]");
+    if detail.len() > 600 {
+        let mut end = 600;
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+        detail.push_str("...");
+    }
+    let message = format!("{what}: {detail}");
+    eprintln!("{message}");
+    Error::new(-32603, message)
+}
+
 pub fn rate_limit(message: &str) -> Error {
     let lower = message.to_ascii_lowercase();
     let hint = [
@@ -35,6 +50,22 @@ pub fn rate_limit(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_names_what_happened_hides_the_key_and_stays_short() {
+        let error = failure(
+            "The model call failed",
+            &format!("bad key sk-secret {}", "x".repeat(2000)),
+            "sk-secret",
+        );
+        assert!(
+            error
+                .message
+                .starts_with("The model call failed: bad key [key] ")
+        );
+        assert!(!error.message.contains("sk-secret"));
+        assert!(error.message.len() < 700);
+    }
 
     #[test]
     fn rate_limits_expose_only_a_bounded_delay() {

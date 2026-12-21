@@ -4,14 +4,14 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            AgentCapabilities, ContentBlock, ContentChunk, Cost, InitializeRequest,
-            InitializeResponse, McpCapabilities, McpServer, McpServerAcpId, NewSessionRequest,
-            NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities,
-            SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption, SessionId,
-            SessionNotification, SessionSystemPromptCapabilities, SessionUpdate,
-            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-            SystemPromptMode, TextContent, UsageUpdate,
+            AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Cost,
+            InitializeRequest, InitializeResponse, McpCapabilities, McpServer, McpServerAcpId,
+            NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+            SessionCapabilities, SessionConfigKind, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelect,
+            SessionConfigSelectOption, SessionId, SessionNotification,
+            SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+            SetSessionConfigOptionResponse, StopReason, SystemPromptMode, TextContent, UsageUpdate,
         },
     },
 };
@@ -21,7 +21,7 @@ use strands::{
     models::openai::{OpenAIApi, OpenAIClientConfig, OpenAIModel},
     models::streaming::Usage as ModelUsage,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 mod container;
 mod cost;
@@ -103,6 +103,12 @@ fn model_option(settings: &Settings, current: &str) -> SessionConfigOption {
     .category(SessionConfigOptionCategory::Model)
 }
 
+enum Ended {
+    Answered(String, Box<PromptResponse>),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     settings: &Settings,
     agent: &mut strands::Agent,
@@ -111,7 +117,8 @@ async fn run(
     session: SessionId,
     model: settings::Model,
     meter: Arc<StdMutex<Meter>>,
-) -> Result<(String, PromptResponse), Error> {
+    cancelled: &mut watch::Receiver<u64>,
+) -> Result<Ended, Error> {
     let options = InvokeOptions::builder()
         .limits(
             InvokeLimits::builder()
@@ -135,8 +142,10 @@ async fn run(
                 return Ok(());
             };
             meter.dollars += dollars;
-            let update =
-                UsageUpdate::new(now.input_tokens, 0).cost(Cost::new(meter.dollars, "USD"));
+            let used = usage.input_tokens
+                + usage.cached_read_tokens.unwrap_or(0)
+                + usage.cached_write_tokens.unwrap_or(0);
+            let update = UsageUpdate::new(used, 0).cost(Cost::new(meter.dollars, "USD"));
             hook_cx
                 .send_notification(SessionNotification::new(
                     hook_session.clone(),
@@ -145,20 +154,43 @@ async fn run(
                 .map_err(strands::Error::other)
         },
     );
-    let result =
-        tokio::time::timeout(settings.turn_timeout, agent.invoke_with(prompt, options)).await;
+    let result = tokio::select! {
+        result = tokio::time::timeout(settings.turn_timeout, agent.invoke_with(prompt, options)) => result,
+        _ = cancelled.changed() => {
+            hook.remove();
+            return Ok(Ended::Cancelled);
+        }
+    };
     hook.remove();
+    let key = &settings.api_key;
     let answer = match result {
         Ok(Ok(answer)) => answer,
         Ok(Err(strands::Error::ModelThrottled(error))) => {
+            eprintln!("Model rate limit: {}", error.message);
             return Err(error::rate_limit(&error.message));
         }
-        _ => return Err(Error::internal_error()),
+        Ok(Err(e)) => return Err(error::failure("The model call failed", &e.to_string(), key)),
+        Err(_) => {
+            return Err(error::failure(
+                "The Turn took too long",
+                &format!(
+                    "no answer within {} seconds",
+                    settings.turn_timeout.as_secs()
+                ),
+                key,
+            ));
+        }
     };
-    if answer.stop_reason() != strands::types::StopReason::EndTurn
-        || answer.to_string().trim().is_empty()
-    {
-        return Err(Error::internal_error());
+    if answer.stop_reason() != strands::types::StopReason::EndTurn {
+        return Err(error::failure(
+            "The Turn ended before the model finished",
+            &format!(
+                "stop reason {:?}; a Turn may use at most {} model calls",
+                answer.stop_reason(),
+                settings.max_model_calls
+            ),
+            key,
+        ));
     }
     let mut response = PromptResponse::new(StopReason::EndTurn);
     if let Some(metrics) = answer.metrics()
@@ -166,7 +198,7 @@ async fn run(
     {
         response = response.usage(usage);
     }
-    Ok((answer.to_string(), response))
+    Ok(Ended::Answered(answer.to_string(), Box::new(response)))
 }
 
 #[tokio::main]
@@ -186,6 +218,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dollars: 0.0,
         })),
     }));
+    let (cancel, _) = watch::channel(0u64);
+    let cancel = Arc::new(cancel);
+    let cancel_on_notification = cancel.clone();
     let initialize = state.clone();
     let new_session = state.clone();
     let configure = state.clone();
@@ -254,11 +289,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return responder.respond_with_error(Error::invalid_params());
                 };
                 let value = value.to_string();
+                let unchanged = value == slot.model;
                 if r.session_id.to_string() != SESSION
                     || r.config_id.to_string() != MODEL_OPTION
-                    || slot.phase != Phase::Open
-                    || slot.agent.is_some()
+                    || !matches!(slot.phase, Phase::Open | Phase::Busy)
                     || !configure_settings.models.iter().any(|m| m.id == value)
+                    || (!unchanged && (slot.phase != Phase::Open || slot.agent.is_some()))
                 {
                     return responder.respond_with_error(Error::invalid_params());
                 }
@@ -288,7 +324,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         slot.system_prompt.clone(),
                     ) {
                         Ok(agent) => agent,
-                        Err(_) => return responder.respond_with_error(Error::internal_error()),
+                        Err(e) => {
+                            return responder.respond_with_error(error::failure(
+                                "The agent cannot be built",
+                                &e.to_string(),
+                                &settings.api_key,
+                            ));
+                        }
                     },
                 };
                 slot.phase = Phase::Busy;
@@ -304,40 +346,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let settings = settings.clone();
                 drop(slot);
                 let prompt = prompt.text.clone();
+                let mut cancelled = cancel.subscribe();
+                cancelled.borrow_and_update();
                 cx.clone().spawn(async move {
-                    for server in servers {
-                        if mcp::install(&mut agent, cx.clone(), server).await.is_err() {
-                            return responder.respond_with_error(Error::internal_error());
+                    let mut installed = servers.is_empty();
+                    let outcome = async {
+                        if !installed {
+                            let installing = mcp::install(&mut agent, cx.clone(), &servers);
+                            let result = tokio::select! {
+                                result = installing => result,
+                                _ = cancelled.changed() => return Ok(Ended::Cancelled),
+                            };
+                            result.map_err(|reason| {
+                                error::failure(
+                                    "The MCP tools cannot be used",
+                                    &reason,
+                                    &settings.api_key,
+                                )
+                            })?;
+                            installed = true;
                         }
+                        let history = agent.messages().len();
+                        let ended = run(
+                            &settings,
+                            &mut agent,
+                            prompt,
+                            cx.clone(),
+                            r.session_id.clone(),
+                            model,
+                            meter,
+                            &mut cancelled,
+                        )
+                        .await;
+                        if !matches!(ended, Ok(Ended::Answered(..))) {
+                            agent.messages_mut().truncate(history);
+                        }
+                        ended
                     }
-                    let outcome = run(
-                        &settings,
-                        &mut agent,
-                        prompt,
-                        cx.clone(),
-                        r.session_id.clone(),
-                        model,
-                        meter,
-                    )
                     .await;
                     let mut slot = session.lock().await;
                     slot.agent = Some(agent);
                     slot.phase = Phase::Open;
+                    if installed {
+                        slot.servers.clear();
+                    } else {
+                        slot.servers = servers;
+                    }
                     drop(slot);
-                    let (text, response) = match outcome {
-                        Ok(result) => result,
-                        Err(e) => return responder.respond_with_error(e),
-                    };
-                    cx.send_notification(SessionNotification::new(
-                        r.session_id,
-                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                            TextContent::new(text),
-                        ))),
-                    ))?;
-                    responder.respond(response)
+                    match outcome {
+                        Ok(Ended::Answered(text, response)) => {
+                            if !text.trim().is_empty() {
+                                cx.send_notification(SessionNotification::new(
+                                    r.session_id,
+                                    SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                        ContentBlock::Text(TextContent::new(text)),
+                                    )),
+                                ))?;
+                            }
+                            responder.respond(*response)
+                        }
+                        Ok(Ended::Cancelled) => {
+                            responder.respond(PromptResponse::new(StopReason::Cancelled))
+                        }
+                        Err(e) => responder.respond_with_error(e),
+                    }
                 })
             },
             agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |n: CancelNotification, _cx| {
+                if n.session_id.to_string() == SESSION {
+                    cancel_on_notification.send_modify(|count| *count += 1);
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
         )
         .connect_to(Stdio::new())
         .await?;

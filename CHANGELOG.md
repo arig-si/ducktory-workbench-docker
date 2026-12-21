@@ -18,6 +18,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Fixed
 
+- The Ducktory agent: a failed or clashing MCP tool list fails that prompt with the reason instead of ending the session, and every page of `tools/list` is read. `session/cancel` ends the Turn and stops its commands. A command past its timeout, or left behind by a cancelled Turn, is killed with its children and its output so far is returned; a command that leaves a background process returns when it exits. Output keeps its end as well as its start, `read` takes an offset and length, and a refused `write` says why. The history is repaired after a cancel or error, an unchanged model is accepted after the first prompt, and errors say what happened. (#11)
 - The provider connects over `wss://`; it had no TLS crypto provider. (#6)
 - A connection that the server silently drops is noticed: connecting has a timeout, and 90 seconds without anything from the server end the connection. (#6)
 - A server that accepts the connection and closes it at once no longer gets a reconnect every second; the waiting starts over only after a connection stayed up for a minute, and a `4000` close waits at least one second. (#6)
