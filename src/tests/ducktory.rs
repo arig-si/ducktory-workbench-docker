@@ -42,6 +42,7 @@ async fn the_ducktory_agent_runs_beside_the_provider_with_its_settings_and_the_c
         hello["models"],
         json!([{"id": "gpt-5"}, {"id": "mini", "input": 0.5}])
     );
+    assert_eq!(hello["api"], "chat");
     assert_eq!(hello["calls"], "7");
     assert_eq!(hello["timeout"], "7200");
     assert_eq!(hello["home"], "");
