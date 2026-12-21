@@ -153,7 +153,11 @@ impl Provider {
         docker: Arc<dyn Docker>,
         agent_executable: PathBuf,
     ) -> Arc<Provider> {
-        Provider::with_limits(config, docker, agent_executable, Limits::default())
+        let limits = Limits {
+            messages: config.kept_messages,
+            bytes: config.kept_mebibytes << 20,
+        };
+        Provider::with_limits(config, docker, agent_executable, limits)
     }
 
     pub fn with_limits(
@@ -316,6 +320,7 @@ impl Provider {
             "workbench/create" => self.create(params).await,
             "workbench/destroy" => self.destroy(params).await.into(),
             "agent/start" => self.start_agent(params).await.into(),
+            "agent/stop" => self.stop_agent(params).await.into(),
             "agent/attach" => self.attach(request, out).await,
             _ => Err(RpcError::new(METHOD_NOT_FOUND)).into(),
         }
@@ -520,6 +525,33 @@ impl Provider {
         });
         let agent = Agent::start(id.clone(), process, self.limits, lost);
         self.inner.lock().unwrap().agents.insert(id, agent);
+        Ok(json!({}))
+    }
+
+    async fn stop_agent(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = string_param(params, "workbenchId")?;
+        self.sync(false).await?;
+        let lock = self.lock_for(&id);
+        let _exclusive = lock.lock().await;
+        let (agent, container) = {
+            let inner = self.inner.lock().unwrap();
+            let workbench = inner
+                .workbenches
+                .get(&id)
+                .ok_or(RpcError::new(UNKNOWN_WORKBENCH))?;
+            (inner.agents.get(&id).cloned(), workbench.container.clone())
+        };
+        let Some(agent) = agent else {
+            return Ok(json!({}));
+        };
+        agent.close();
+        if let Some(container) = container {
+            self.docker
+                .restart(&container)
+                .await
+                .map_err(RpcError::internal)?;
+        }
+        self.inner.lock().unwrap().agents.remove(&id);
         Ok(json!({}))
     }
 

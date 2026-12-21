@@ -11,6 +11,18 @@ pub struct Config {
     pub offers: Vec<Offer>,
     #[serde(default)]
     pub harnesses: Harnesses,
+    #[serde(default = "default_kept_messages")]
+    pub kept_messages: usize,
+    #[serde(default = "default_kept_mebibytes")]
+    pub kept_mebibytes: usize,
+}
+
+fn default_kept_messages() -> usize {
+    10_000
+}
+
+fn default_kept_mebibytes() -> usize {
+    64
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -148,6 +160,9 @@ impl Config {
     fn validate(&self) -> Result<(), String> {
         if !(self.matara_url.starts_with("ws://") || self.matara_url.starts_with("wss://")) {
             return Err("matara_url must start with ws:// or wss://".into());
+        }
+        if self.kept_messages == 0 || self.kept_mebibytes == 0 {
+            return Err("kept_messages and kept_mebibytes must be at least 1".into());
         }
         let mut names = BTreeSet::new();
         for offer in &self.offers {
@@ -366,5 +381,23 @@ harnesses:
         );
         assert!(with("    base_url", "    api: completions\n    base_url").contains("completions"));
         assert!(with("    base_url", "    extra: 1\n    base_url").contains("extra"));
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    const BASE: &str =
+        "matara_url: ws://x\ntoken_file: /t\noffers:\n  - {name: a, capacity: 1, image: i}\n";
+
+    #[test]
+    fn the_kept_messages_default_to_ten_thousand_messages_or_64_mebibytes() {
+        let config = Config::parse(BASE).unwrap();
+        assert_eq!((config.kept_messages, config.kept_mebibytes), (10_000, 64));
+        let config =
+            Config::parse(&format!("{BASE}kept_messages: 50\nkept_mebibytes: 2\n")).unwrap();
+        assert_eq!((config.kept_messages, config.kept_mebibytes), (50, 2));
+        assert!(Config::parse(&format!("{BASE}kept_messages: 0\n")).is_err());
     }
 }

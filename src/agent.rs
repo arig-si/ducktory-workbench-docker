@@ -24,8 +24,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            messages: 1000,
-            bytes: 16 << 20,
+            messages: 10_000,
+            bytes: 64 << 20,
         }
     }
 }
