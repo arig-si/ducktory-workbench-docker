@@ -58,7 +58,7 @@ harnesses:
       - { id: gpt-5-mini, input: 0.25, output: 2.0, cached_read: 0.025 }
     max_model_calls: 200
     turn_timeout_seconds: 7200
-    sessions_dir: /var/lib/ducktory/sessions
+    data_dir: /var/lib/ducktory/data
 ```
 
 | Key | Meaning |
@@ -67,10 +67,10 @@ harnesses:
 | `base_url` | The OpenAI-compatible API, version included. |
 | `api` | Optional. `responses` (default) or `chat`: which OpenAI API the agent calls. Many compatible servers offer only `chat`. |
 | `models` | The models Matara can choose from; the first is the default. A price is USD per million tokens (`input`, `output`, `cached_read`, `cached_write`); a model without prices reports no cost. `context_window` is the model's context size in tokens; without it the agent uses what it knows of the model, or a default, to decide when to summarize. |
-| `sessions_dir` | Optional, default `ducktory-sessions` (relative to the provider's working directory). Where the agent saves its sessions, one folder per Workbench; the provider deletes a Workbench's folder when the Workbench is destroyed. A new agent process resumes its session (`session/resume`) from it. |
+| `data_dir` | Optional, default `ducktory-data` (relative to the provider's working directory). The agent's data folder, one per Workbench; it keeps its sessions in `sessions` below it. the provider deletes a Workbench's folder when the Workbench is destroyed. A new agent process resumes its session (`session/resume`) from it. |
 | `max_model_calls`, `turn_timeout_seconds` | Limits of one Turn. Defaults: 200 and 7200. |
 
-The agent, [`crates/ducktory-agent`](crates/ducktory-agent), gets these as `DUCKTORY_BASE_URL`, `DUCKTORY_API`, `DUCKTORY_MODELS` (JSON), `DUCKTORY_MAX_MODEL_CALLS`, `DUCKTORY_TURN_TIMEOUT_SECONDS` and `DUCKTORY_SESSIONS_DIR` (the Workbench's folder), and the container's id as `DUCKTORY_CONTAINER`.
+The agent, [`crates/ducktory-agent`](crates/ducktory-agent), gets these as `DUCKTORY_BASE_URL`, `DUCKTORY_API`, `DUCKTORY_MODELS` (JSON), `DUCKTORY_MAX_MODEL_CALLS`, `DUCKTORY_TURN_TIMEOUT_SECONDS` and `DUCKTORY_DATA_DIR` (the Workbench's folder), and the container's id as `DUCKTORY_CONTAINER`.
 
 ## A Workbench image for Claude Code
 

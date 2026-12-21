@@ -146,18 +146,15 @@ async fn the_ducktory_agent_needs_an_api_key_and_says_so() {
 #[test]
 fn a_workbench_id_that_is_not_a_folder_name_is_refused() {
     let config = crate::config::Config::parse(
-        "matara_url: ws://x\ntoken_file: /t\noffers:\n  - {name: a, capacity: 1, image: i}\nharnesses:\n  ducktory:\n    env_file: /e\n    base_url: http://m/v1\n    models: [m]\n    sessions_dir: /var/s\n",
+        "matara_url: ws://x\ntoken_file: /t\noffers:\n  - {name: a, capacity: 1, image: i}\nharnesses:\n  ducktory:\n    env_file: /e\n    base_url: http://m/v1\n    models: [m]\n    data_dir: /var/s\n",
     )
     .unwrap();
     let ducktory = config.harnesses.ducktory.as_ref().unwrap();
     assert_eq!(
-        crate::provider::sessions_dir(ducktory, "wb_1-a").unwrap(),
+        crate::provider::data_dir(ducktory, "wb_1-a").unwrap(),
         std::path::PathBuf::from("/var/s/wb_1-a")
     );
     for bad in ["", "..", "a/b", "a b"] {
-        assert!(
-            crate::provider::sessions_dir(ducktory, bad).is_err(),
-            "{bad}"
-        );
+        assert!(crate::provider::data_dir(ducktory, bad).is_err(), "{bad}");
     }
 }

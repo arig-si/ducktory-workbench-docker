@@ -18,7 +18,7 @@ Output keeps its first and last 64 KiB per stream and says how much was cut; a l
 
 ## Sessions
 
-`session/new` answers with a session id the agent made up. After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in `DUCKTORY_SESSIONS_DIR`. A new process answers `initialize` with `sessionCapabilities.resume` and `session/resume` loads that session: the history and the running cost go on where they stopped, nothing is replayed, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
+`session/new` answers with a session id the agent made up. After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in the `sessions` folder of `DUCKTORY_DATA_DIR`. A new process answers `initialize` with `sessionCapabilities.resume` and `session/resume` loads that session: the history and the running cost go on where they stopped, nothing is replayed, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
 
 ## Long conversations and retries
 
@@ -43,7 +43,7 @@ A Turn ends with an error after `DUCKTORY_MAX_MODEL_CALLS` model calls or `DUCKT
 | `DUCKTORY_BASE_URL` | The OpenAI-compatible API, version included. |
 | `DUCKTORY_API` | `responses` (default) or `chat`. |
 | `DUCKTORY_MODELS` | JSON: `[{"id": "...", "input": 1.0, "output": 2.0, "cached_read": 0.1, "cached_write": 1.25, "context_window": 128000}]`, prices in USD per million tokens, all optional, and the context size in tokens. |
-| `DUCKTORY_SESSIONS_DIR` | The folder the sessions are saved in. |
+| `DUCKTORY_DATA_DIR` | The agent's data folder, one per Workbench. It keeps its sessions in `sessions` below it. |
 | `DUCKTORY_MAX_MODEL_CALLS` | Model calls allowed in one Turn. |
 | `DUCKTORY_TURN_TIMEOUT_SECONDS` | Seconds allowed for one Turn. |
 

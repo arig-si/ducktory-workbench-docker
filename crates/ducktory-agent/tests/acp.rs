@@ -148,7 +148,7 @@ fn settings(model: &Model) -> Vec<(&'static str, String)> {
 
 fn settings_in(model: &Model, dir: &std::path::Path) -> Vec<(&'static str, String)> {
     vec![
-        ("DUCKTORY_SESSIONS_DIR", dir.display().to_string()),
+        ("DUCKTORY_DATA_DIR", dir.display().to_string()),
         ("DUCKTORY_CONTAINER", "none".into()),
         ("DUCKTORY_API_KEY", "sk-test".into()),
         ("DUCKTORY_BASE_URL", model.url.clone()),

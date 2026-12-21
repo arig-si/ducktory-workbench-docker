@@ -5,6 +5,7 @@ use strands::{
     types::{ContentBlock, Message, Role, ToolResultBlock, ToolResultContent},
 };
 
+pub const FOLDER: &str = "sessions";
 pub const COST_KEY: &str = "ducktory.cost";
 
 pub fn new_id() -> String {

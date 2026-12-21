@@ -102,7 +102,7 @@ pub struct Provider {
     adopted: tokio::sync::Mutex<Option<String>>,
 }
 
-pub(crate) fn sessions_dir(ducktory: &Ducktory, workbench: &str) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(ducktory: &Ducktory, workbench: &str) -> Result<PathBuf, String> {
     if workbench.is_empty()
         || !workbench
             .chars()
@@ -112,13 +112,13 @@ pub(crate) fn sessions_dir(ducktory: &Ducktory, workbench: &str) -> Result<PathB
             "the Workbench id {workbench:?} cannot name a folder"
         ));
     }
-    Ok(ducktory.sessions_dir.join(workbench))
+    Ok(ducktory.data_dir.join(workbench))
 }
 
 pub(crate) fn ducktory_env(
     ducktory: &Ducktory,
     container: &str,
-    sessions: &Path,
+    data: &Path,
 ) -> Result<Vec<(String, String)>, String> {
     let mut env: Vec<(String, String)> = read_env_file(&ducktory.env_file)?
         .into_iter()
@@ -143,8 +143,8 @@ pub(crate) fn ducktory_env(
         ("DUCKTORY_API".into(), ducktory.api.name().into()),
         ("DUCKTORY_MODELS".into(), models),
         (
-            "DUCKTORY_SESSIONS_DIR".into(),
-            sessions.to_string_lossy().into_owned(),
+            "DUCKTORY_DATA_DIR".into(),
+            data.to_string_lossy().into_owned(),
         ),
         (
             "DUCKTORY_MAX_MODEL_CALLS".into(),
@@ -474,11 +474,11 @@ impl Provider {
             self.inner.lock().unwrap().workbenches.remove(&id);
         }
         if let Some(ducktory) = &self.harnesses.ducktory
-            && let Ok(sessions) = sessions_dir(ducktory, &id)
-            && let Err(e) = tokio::fs::remove_dir_all(&sessions).await
+            && let Ok(data) = data_dir(ducktory, &id)
+            && let Err(e) = tokio::fs::remove_dir_all(&data).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(workbench = %id, error = %e, "cannot delete the agent's sessions");
+            tracing::warn!(workbench = %id, error = %e, "cannot delete the agent's data");
         }
         Ok(json!({}))
     }
@@ -520,11 +520,11 @@ impl Provider {
                 tracing::error!(workbench = %id, error = %e, "cannot start the Ducktory agent");
                 RpcError::internal(e)
             };
-            let sessions = sessions_dir(ducktory, &id).map_err(fail)?;
-            tokio::fs::create_dir_all(&sessions)
+            let data = data_dir(ducktory, &id).map_err(fail)?;
+            tokio::fs::create_dir_all(&data)
                 .await
-                .map_err(|e| fail(format!("cannot create {}: {e}", sessions.display())))?;
-            let env = ducktory_env(ducktory, &container, &sessions).map_err(fail)?;
+                .map_err(|e| fail(format!("cannot create {}: {e}", data.display())))?;
+            let env = ducktory_env(ducktory, &container, &data).map_err(fail)?;
             local::spawn(&self.agent_executable, &env).map_err(|e| {
                 tracing::error!(workbench = %id, error = %e, "cannot start the Ducktory agent");
                 RpcError::internal(e)

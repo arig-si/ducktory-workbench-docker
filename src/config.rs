@@ -55,12 +55,12 @@ pub struct Ducktory {
     pub max_model_calls: u32,
     #[serde(default = "default_turn_timeout_seconds")]
     pub turn_timeout_seconds: u64,
-    #[serde(default = "default_sessions_dir")]
-    pub sessions_dir: PathBuf,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
 }
 
-fn default_sessions_dir() -> PathBuf {
-    PathBuf::from("ducktory-sessions")
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("ducktory-data")
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
@@ -378,7 +378,7 @@ harnesses:
         assert_eq!(d.api, Api::Responses);
         assert_eq!(d.max_model_calls, 200);
         assert_eq!(d.turn_timeout_seconds, 7200);
-        assert_eq!(d.sessions_dir, PathBuf::from("ducktory-sessions"));
+        assert_eq!(d.data_dir, PathBuf::from("ducktory-data"));
         assert_eq!(d.models[0].context_window, None);
         assert!(c.harnesses.commands.contains_key("claude-code"));
         assert!(!c.harnesses.commands.contains_key("ducktory"));

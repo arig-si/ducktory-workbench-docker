@@ -213,7 +213,7 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     std::fs::write(&env_file, "DUCKTORY_API_KEY=sk-real-agent\n").unwrap();
     let server = Server::start().await;
     let config = Config::parse(&format!(
-        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, capacity: 1, image: \"alpine:3\"}}\nharnesses:\n  ducktory:\n    env_file: {}\n    base_url: {url}\n    api: chat\n    models: [m]\n    sessions_dir: {}\n",
+        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, capacity: 1, image: \"alpine:3\"}}\nharnesses:\n  ducktory:\n    env_file: {}\n    base_url: {url}\n    api: chat\n    models: [m]\n    data_dir: {}\n",
         server.url,
         token_file.display(),
         env_file.display(),

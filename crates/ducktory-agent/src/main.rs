@@ -86,7 +86,10 @@ async fn build_agent(
     let mut agent = strands::Agent::builder()
         .model(model)
         .context_manager(ContextManagerStrategy::Auto)
-        .session_manager(session::manager(&settings.sessions_dir, session_id)?)
+        .session_manager(session::manager(
+            &settings.data_dir.join(session::FOLDER),
+            session_id,
+        )?)
         .printer(false)
         .tools(bench.tools())
         .build()?;
@@ -339,7 +342,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             async move |r: ResumeSessionRequest, responder, _cx| {
                 let mut slot = resume_session.lock().await;
                 let id = r.session_id.to_string();
-                if !session::exists(&resume_settings.sessions_dir, &id) {
+                if !session::exists(&resume_settings.data_dir.join(session::FOLDER), &id) {
                     return responder.respond_with_error(Error::invalid_params());
                 }
                 if let Err(e) = open(&mut slot, &r.cwd, r.mcp_servers, r.system_prompt, id, true) {
