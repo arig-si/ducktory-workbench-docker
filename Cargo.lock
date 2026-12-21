@@ -697,6 +697,9 @@ name = "ducktory-agent"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "async-trait",
+ "bollard",
+ "futures-util",
  "serde",
  "serde_json",
  "strands",
