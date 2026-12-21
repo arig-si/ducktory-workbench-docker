@@ -10,13 +10,14 @@ use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::docker::{
-    ContainerSpec, Docker, ExecSpec, Found, OFFER_LABEL, PROVIDER_LABEL, Process, WORKBENCH_LABEL,
+    ContainerSpec, Docker, ExecSpec, Exit, Found, OFFER_LABEL, PROVIDER_LABEL, Process,
+    WORKBENCH_LABEL,
 };
 
 pub struct FakeProcess {
-    stdout: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    exit: Option<oneshot::Sender<Option<i64>>>,
-    stdin: Arc<tokio::sync::Mutex<BufReader<DuplexStream>>>,
+    stdout: Option<mpsc::UnboundedSender<Result<Vec<u8>, String>>>,
+    exit: Option<oneshot::Sender<Exit>>,
+    stdin: Option<Arc<tokio::sync::Mutex<BufReader<DuplexStream>>>>,
 }
 
 #[derive(Default)]
@@ -27,6 +28,8 @@ pub struct FakeDocker {
     pub created: Mutex<u32>,
     pub execs: Mutex<Vec<ExecSpec>>,
     pub processes: Mutex<Vec<FakeProcess>>,
+    pub restarts: Mutex<Vec<String>>,
+    pub restart_fails: Mutex<Option<String>>,
 }
 
 impl FakeDocker {
@@ -36,17 +39,50 @@ impl FakeDocker {
             .stdout
             .as_ref()
             .unwrap()
-            .send(text.as_bytes().to_vec());
+            .send(Ok(text.as_bytes().to_vec()));
     }
 
     pub fn finish(&self, process: usize, code: Option<i64>) {
+        self.end(process, Exit::Gone(code));
+    }
+
+    pub fn finish_running(&self, process: usize) {
+        self.end(process, Exit::Running);
+    }
+
+    fn end(&self, process: usize, exit: Exit) {
         let mut processes = self.processes.lock().unwrap();
         processes[process].stdout = None;
-        let _ = processes[process].exit.take().unwrap().send(code);
+        let _ = processes[process].exit.take().unwrap().send(exit);
+    }
+
+    pub fn fail_stdout(&self, process: usize) {
+        let processes = self.processes.lock().unwrap();
+        let _ = processes[process]
+            .stdout
+            .as_ref()
+            .unwrap()
+            .send(Err("stream error".into()));
+    }
+
+    pub fn break_stdin(&self, process: usize) {
+        self.processes.lock().unwrap()[process].stdin = None;
+    }
+
+    pub fn set_running(&self, container: &str, running: bool) {
+        self.containers
+            .lock()
+            .unwrap()
+            .get_mut(container)
+            .unwrap()
+            .1 = running;
     }
 
     pub async fn heard(&self, process: usize) -> String {
-        let stdin = self.processes.lock().unwrap()[process].stdin.clone();
+        let stdin = self.processes.lock().unwrap()[process]
+            .stdin
+            .clone()
+            .unwrap();
         let mut line = String::new();
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -125,6 +161,19 @@ impl Docker for FakeDocker {
         Ok(())
     }
 
+    async fn restart(&self, container_id: &str) -> Result<(), String> {
+        if let Some(message) = self.restart_fails.lock().unwrap().clone() {
+            return Err(message);
+        }
+        let mut containers = self.containers.lock().unwrap();
+        let (_, running) = containers
+            .get_mut(container_id)
+            .ok_or("no such container")?;
+        *running = true;
+        self.restarts.lock().unwrap().push(container_id.to_string());
+        Ok(())
+    }
+
     async fn exec(&self, spec: &ExecSpec) -> Result<Process, String> {
         if !self
             .containers
@@ -135,19 +184,19 @@ impl Docker for FakeDocker {
             return Err("no such container".into());
         }
         self.execs.lock().unwrap().push(spec.clone());
-        let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
         let (exit_tx, exit_rx) = oneshot::channel();
         let (writer, reader) = tokio::io::duplex(1 << 20);
         self.processes.lock().unwrap().push(FakeProcess {
             stdout: Some(stdout_tx),
             exit: Some(exit_tx),
-            stdin: Arc::new(tokio::sync::Mutex::new(BufReader::new(reader))),
+            stdin: Some(Arc::new(tokio::sync::Mutex::new(BufReader::new(reader)))),
         });
         let stdout = futures_util::stream::poll_fn(move |cx| stdout_rx.poll_recv(cx)).boxed();
         Ok(Process {
             stdin: Box::pin(writer),
             stdout,
-            exit: Box::pin(async move { exit_rx.await.unwrap_or(None) }),
+            exit: Box::pin(async move { exit_rx.await.unwrap_or(Exit::Gone(None)) }),
         })
     }
 }

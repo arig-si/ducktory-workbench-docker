@@ -11,7 +11,7 @@ use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptionsBuilder, InspectImageOptions,
-    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
+    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder, RestartContainerOptions,
 };
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -42,10 +42,16 @@ pub struct ExecSpec {
     pub env: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Exit {
+    Gone(Option<i64>),
+    Running,
+}
+
 pub struct Process {
     pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
-    pub stdout: BoxStream<'static, Vec<u8>>,
-    pub exit: Pin<Box<dyn Future<Output = Option<i64>> + Send>>,
+    pub stdout: BoxStream<'static, Result<Vec<u8>, String>>,
+    pub exit: Pin<Box<dyn Future<Output = Exit> + Send>>,
 }
 
 #[async_trait]
@@ -53,6 +59,7 @@ pub trait Docker: Send + Sync {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, String>;
     async fn list(&self, provider: &str) -> Result<Vec<Found>, String>;
     async fn remove(&self, container_id: &str) -> Result<(), String>;
+    async fn restart(&self, container_id: &str) -> Result<(), String>;
     async fn exec(&self, spec: &ExecSpec) -> Result<Process, String>;
 }
 
@@ -175,6 +182,13 @@ impl Docker for Engine {
         }
     }
 
+    async fn restart(&self, container_id: &str) -> Result<(), String> {
+        self.docker
+            .restart_container(container_id, None::<RestartContainerOptions>)
+            .await
+            .map_err(describe)
+    }
+
     async fn exec(&self, spec: &ExecSpec) -> Result<Process, String> {
         let options = CreateExecOptions {
             attach_stdin: Some(true),
@@ -204,15 +218,15 @@ impl Docker for Engine {
             return Err("Docker did not attach to the process".into());
         };
         let stdout = output
-            .take_while(|frame| std::future::ready(frame.is_ok()))
             .filter_map(|frame| async move {
                 match frame {
-                    Ok(LogOutput::StdOut { message }) => Some(message.to_vec()),
+                    Ok(LogOutput::StdOut { message }) => Some(Ok(message.to_vec())),
                     Ok(LogOutput::StdErr { message }) => {
                         tracing::debug!(stderr = %String::from_utf8_lossy(&message), "the agent wrote to stderr");
                         None
                     }
-                    _ => None,
+                    Ok(_) => None,
+                    Err(e) => Some(Err(describe(e))),
                 }
             })
             .boxed();
@@ -222,13 +236,13 @@ impl Docker for Engine {
             for _ in 0..100 {
                 match docker.inspect_exec(&exec_id).await {
                     Ok(inspected) if inspected.running == Some(false) => {
-                        return inspected.exit_code;
+                        return Exit::Gone(inspected.exit_code);
                     }
                     Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                    Err(_) => return None,
+                    Err(_) => break,
                 }
             }
-            None
+            Exit::Running
         });
         Ok(Process {
             stdin: input,

@@ -277,10 +277,12 @@ where
                 let out = out.clone();
                 tokio::spawn(async move {
                     let reply = provider.handle(&request, &out).await;
-                    let _ = out.send(match reply.result {
-                        Ok(result) => rpc::result(&request.id, result),
-                        Err(e) => rpc::error(&request.id, &e),
-                    });
+                    if !reply.sent {
+                        let _ = out.send(match reply.result {
+                            Ok(result) => rpc::result(&request.id, result),
+                            Err(e) => rpc::error(&request.id, &e),
+                        });
+                    }
                     if let Some(after) = reply.after {
                         tokio::spawn(after);
                     }
@@ -291,7 +293,10 @@ where
                 let _ = out.send(rpc::error(&request.id, &error));
             }
             Incoming::Notification { method, params } if initialized => {
-                provider.notification(&method, &params);
+                if !provider.notification(&method, &params) {
+                    tracing::warn!("closing the connection so that the next attach starts over");
+                    break closed(initialized);
+                }
             }
             Incoming::Invalid { id, error } => {
                 let _ = out.send(rpc::error(&id, &error));
