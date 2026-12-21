@@ -102,7 +102,10 @@ pub struct Provider {
     adopted: tokio::sync::Mutex<Option<String>>,
 }
 
-fn ducktory_env(ducktory: &Ducktory, container: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn ducktory_env(
+    ducktory: &Ducktory,
+    container: &str,
+) -> Result<Vec<(String, String)>, String> {
     let mut env: Vec<(String, String)> = read_env_file(&ducktory.env_file)?
         .into_iter()
         .filter_map(|line| {
@@ -110,6 +113,15 @@ fn ducktory_env(ducktory: &Ducktory, container: &str) -> Result<Vec<(String, Str
                 .map(|(n, v)| (n.to_string(), v.to_string()))
         })
         .collect();
+    if !env
+        .iter()
+        .any(|(name, value)| name == "DUCKTORY_API_KEY" && !value.trim().is_empty())
+    {
+        return Err(format!(
+            "DUCKTORY_API_KEY is not set in {}",
+            ducktory.env_file.display()
+        ));
+    }
     let models = serde_json::to_string(&ducktory.models).map_err(|e| e.to_string())?;
     env.extend([
         ("DUCKTORY_CONTAINER".into(), container.to_string()),
@@ -447,25 +459,41 @@ impl Provider {
         self.sync(false).await?;
         let lock = self.lock_for(&id);
         let _exclusive = lock.lock().await;
-        let container = {
-            let inner = self.inner.lock().unwrap();
+        let (container, exited) = {
+            let mut inner = self.inner.lock().unwrap();
             let workbench = inner
                 .workbenches
                 .get(&id)
                 .ok_or(RpcError::new(UNKNOWN_WORKBENCH))?;
-            if inner.agents.contains_key(&id) {
-                return Ok(json!({}));
-            }
-            match (&workbench.state, &workbench.container) {
+            let container = match (&workbench.state, &workbench.container) {
                 (State::Ready, Some(container)) => container.clone(),
                 _ => return Err(RpcError::internal("The Workbench is not ready")),
+            };
+            match inner.agents.get(&id) {
+                Some(agent) if !agent.has_exited() => return Ok(json!({})),
+                Some(_) => (container, inner.agents.remove(&id)),
+                None => (container, None),
             }
         };
+        if let Some(agent) = exited {
+            tracing::info!(workbench = %id, "starting a new agent after the last one exited; restarting the container to end what it left");
+            agent.close();
+            self.docker
+                .restart(&container)
+                .await
+                .map_err(RpcError::internal)?;
+        }
         let process = if harness_name == "ducktory"
             && let Some(ducktory) = &self.harnesses.ducktory
         {
-            let env = ducktory_env(ducktory, &container).map_err(RpcError::internal)?;
-            local::spawn(&self.agent_executable, &env).map_err(RpcError::internal)?
+            let env = ducktory_env(ducktory, &container).map_err(|e| {
+                tracing::error!(workbench = %id, error = %e, "cannot start the Ducktory agent");
+                RpcError::internal(e)
+            })?;
+            local::spawn(&self.agent_executable, &env).map_err(|e| {
+                tracing::error!(workbench = %id, error = %e, "cannot start the Ducktory agent");
+                RpcError::internal(e)
+            })?
         } else {
             let harness = self
                 .harnesses

@@ -241,6 +241,11 @@ impl Agent {
         }
     }
 
+    pub fn has_exited(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.closed || state.exit.is_some()
+    }
+
     pub fn gone(&self) {
         self.stop_process();
         let mut state = self.state.lock().unwrap();
