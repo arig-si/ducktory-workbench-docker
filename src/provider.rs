@@ -114,6 +114,7 @@ fn ducktory_env(ducktory: &Ducktory, container: &str) -> Result<Vec<(String, Str
     env.extend([
         ("DUCKTORY_CONTAINER".into(), container.to_string()),
         ("DUCKTORY_BASE_URL".into(), ducktory.base_url.clone()),
+        ("DUCKTORY_API".into(), ducktory.api.name().into()),
         ("DUCKTORY_MODELS".into(), models),
         (
             "DUCKTORY_MAX_MODEL_CALLS".into(),

@@ -34,7 +34,7 @@ fn timing() -> Timing {
 
 const STUB_AGENT: &str = r#"#!/bin/sh
 echo $$ > "$(dirname "$0")/pid"
-printf '{"container":"%s","key":"%s","base":"%s","models":%s,"calls":"%s","timeout":"%s","home":"%s"}\n' "$DUCKTORY_CONTAINER" "$DUCKTORY_API_KEY" "$DUCKTORY_BASE_URL" "$DUCKTORY_MODELS" "$DUCKTORY_MAX_MODEL_CALLS" "$DUCKTORY_TURN_TIMEOUT_SECONDS" "$HOME"
+printf '{"container":"%s","key":"%s","base":"%s","models":%s,"api":"%s","calls":"%s","timeout":"%s","home":"%s"}\n' "$DUCKTORY_CONTAINER" "$DUCKTORY_API_KEY" "$DUCKTORY_BASE_URL" "$DUCKTORY_MODELS" "$DUCKTORY_API" "$DUCKTORY_MAX_MODEL_CALLS" "$DUCKTORY_TURN_TIMEOUT_SECONDS" "$HOME"
 while read line; do echo "$line"; done
 exit 4
 "#;
@@ -145,7 +145,7 @@ async fn launch_on(
     std::fs::write(&stub, STUB_AGENT).unwrap();
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let config = Config::parse(&format!(
-        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: {}}}\nharnesses:\n  echo:\n    command: {}\n    env_file: {}\n  ducktory:\n    env_file: {}\n    base_url: https://models.example.com/v1\n    models: [gpt-5, {{id: mini, input: 0.5}}]\n    max_model_calls: 7\n",
+        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: {}}}\nharnesses:\n  echo:\n    command: {}\n    env_file: {}\n  ducktory:\n    env_file: {}\n    base_url: https://models.example.com/v1\n    api: chat\n    models: [gpt-5, {{id: mini, input: 0.5}}]\n    max_model_calls: 7\n",
         server.url,
         token_file.display(),
         image,

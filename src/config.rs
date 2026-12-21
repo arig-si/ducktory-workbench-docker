@@ -36,11 +36,30 @@ pub struct Harnesses {
 pub struct Ducktory {
     pub env_file: PathBuf,
     pub base_url: String,
+    #[serde(default)]
+    pub api: Api,
     pub models: Vec<Model>,
     #[serde(default = "default_max_model_calls")]
     pub max_model_calls: u32,
     #[serde(default = "default_turn_timeout_seconds")]
     pub turn_timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Api {
+    #[default]
+    Responses,
+    Chat,
+}
+
+impl Api {
+    pub fn name(self) -> &'static str {
+        match self {
+            Api::Responses => "responses",
+            Api::Chat => "chat",
+        }
+    }
 }
 
 fn default_max_model_calls() -> u32 {
@@ -323,6 +342,7 @@ harnesses:
         assert_eq!(d.models[0].id, "gpt-5");
         assert_eq!(d.models[0].input, None);
         assert_eq!(d.models[1].output, Some(2.0));
+        assert_eq!(d.api, Api::Responses);
         assert_eq!(d.max_model_calls, 200);
         assert_eq!(d.turn_timeout_seconds, 7200);
         assert!(c.harnesses.commands.contains_key("claude-code"));
@@ -344,6 +364,7 @@ harnesses:
             with("    base_url", "    max_model_calls: 0\n    base_url")
                 .contains("max_model_calls")
         );
+        assert!(with("    base_url", "    api: completions\n    base_url").contains("completions"));
         assert!(with("    base_url", "    extra: 1\n    base_url").contains("extra"));
     }
 }
