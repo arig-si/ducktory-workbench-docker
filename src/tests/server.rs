@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -11,12 +12,16 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
 pub const WAIT: Duration = Duration::from_secs(10);
 
 pub struct Server {
     listener: TcpListener,
     pub url: String,
     reject: Arc<Mutex<Option<StatusCode>>>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 }
 
 impl Server {
@@ -30,7 +35,45 @@ impl Server {
             listener,
             url,
             reject: Arc::default(),
+            tls: None,
         }
+    }
+
+    pub async fn start_tls() -> (Server, Arc<rustls::ClientConfig>) {
+        let mut server = Server::start().await;
+        server.url = server
+            .url
+            .replacen("ws://", "wss://", 1)
+            .replace("127.0.0.1", "localhost");
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = certified.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        server.tls = Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (server, Arc::new(client))
+    }
+
+    pub async fn accept_tcp(&self) -> TcpStream {
+        timeout(WAIT, self.listener.accept())
+            .await
+            .expect("the provider did not connect")
+            .unwrap()
+            .0
     }
 
     pub fn reject_with(&self, status: Option<StatusCode>) {
@@ -54,6 +97,10 @@ impl Server {
     }
 
     async fn upgrade(&self, tcp: TcpStream) -> Result<Conn, ()> {
+        let tcp: Box<dyn Io> = match &self.tls {
+            Some(acceptor) => Box::new(acceptor.accept(tcp).await.map_err(|_| ())?),
+            None => Box::new(tcp),
+        };
         let reject = *self.reject.lock().unwrap();
         let token = Arc::new(Mutex::new(String::new()));
         let seen = Arc::clone(&token);
@@ -84,7 +131,7 @@ impl Server {
 }
 
 pub struct Conn {
-    ws: WebSocketStream<TcpStream>,
+    ws: WebSocketStream<Box<dyn Io>>,
     pub authorization: String,
     next_id: i64,
 }
@@ -96,6 +143,32 @@ impl Conn {
             .expect("nothing arrived")
             .expect("the connection ended")
             .expect("websocket error")
+    }
+
+    pub async fn try_recv_json(&mut self, within: Duration) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(deadline, self.ws.next()).await {
+                Err(_) => return None,
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    return Some(serde_json::from_str(&text).unwrap());
+                }
+                Ok(Some(Ok(_))) => continue,
+                Ok(_) => return None,
+            }
+        }
+    }
+
+    pub async fn send_ping(&mut self) {
+        self.ws.send(Message::Ping(vec![7].into())).await.unwrap();
+    }
+
+    pub async fn next_pong(&mut self) -> Vec<u8> {
+        loop {
+            if let Message::Pong(payload) = self.recv().await {
+                return payload.to_vec();
+            }
+        }
     }
 
     pub async fn recv_json(&mut self) -> Value {

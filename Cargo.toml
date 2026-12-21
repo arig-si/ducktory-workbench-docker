@@ -10,6 +10,7 @@ description = "A Ducktory Workbench Provider that supplies Workbenches as Docker
 async-trait = "0.1.92"
 bollard = "0.22.0"
 futures-util = "0.3.34"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml_ng = "0.10.0"
@@ -17,3 +18,8 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time", "
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+rustls-pemfile = "2.2.0"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
