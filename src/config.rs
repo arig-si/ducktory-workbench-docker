@@ -55,6 +55,12 @@ pub struct Ducktory {
     pub max_model_calls: u32,
     #[serde(default = "default_turn_timeout_seconds")]
     pub turn_timeout_seconds: u64,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+}
+
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("ducktory-data")
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
@@ -94,6 +100,8 @@ pub struct Model {
     pub cached_read: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_write: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +114,7 @@ enum ModelEntry {
         output: Option<f64>,
         cached_read: Option<f64>,
         cached_write: Option<f64>,
+        context_window: Option<u64>,
     },
 }
 
@@ -118,6 +127,7 @@ impl From<ModelEntry> for Model {
                 output: None,
                 cached_read: None,
                 cached_write: None,
+                context_window: None,
             },
             ModelEntry::Priced {
                 id,
@@ -125,12 +135,14 @@ impl From<ModelEntry> for Model {
                 output,
                 cached_read,
                 cached_write,
+                context_window,
             } => Model {
                 id,
                 input,
                 output,
                 cached_read,
                 cached_write,
+                context_window,
             },
         }
     }
@@ -226,6 +238,12 @@ impl Ducktory {
                     model.id
                 ));
             }
+        }
+        if let Some(model) = self.models.iter().find(|m| m.context_window == Some(0)) {
+            return Err(format!(
+                "harness ducktory: model {} has context_window 0",
+                model.id
+            ));
         }
         if self.max_model_calls == 0 {
             return Err("harness ducktory: max_model_calls is 0".into());
@@ -360,6 +378,8 @@ harnesses:
         assert_eq!(d.api, Api::Responses);
         assert_eq!(d.max_model_calls, 200);
         assert_eq!(d.turn_timeout_seconds, 7200);
+        assert_eq!(d.data_dir, PathBuf::from("ducktory-data"));
+        assert_eq!(d.models[0].context_window, None);
         assert!(c.harnesses.commands.contains_key("claude-code"));
         assert!(!c.harnesses.commands.contains_key("ducktory"));
     }
@@ -378,6 +398,10 @@ harnesses:
         assert!(
             with("    base_url", "    max_model_calls: 0\n    base_url")
                 .contains("max_model_calls")
+        );
+        assert!(
+            with("gpt-5-mini, input", "gpt-5-mini, context_window: 0, input")
+                .contains("context_window")
         );
         assert!(with("    base_url", "    api: completions\n    base_url").contains("completions"));
         assert!(with("    base_url", "    extra: 1\n    base_url").contains("extra"));

@@ -40,12 +40,15 @@ async fn the_ducktory_agent_runs_beside_the_provider_with_its_settings_and_the_c
     assert_eq!(hello["base"], "https://models.example.com/v1");
     assert_eq!(
         hello["models"],
-        json!([{"id": "gpt-5"}, {"id": "mini", "input": 0.5}])
+        json!([{"id": "gpt-5"}, {"id": "mini", "input": 0.5, "context_window": 400000}])
     );
     assert_eq!(hello["api"], "chat");
     assert_eq!(hello["calls"], "7");
     assert_eq!(hello["timeout"], "7200");
     assert_eq!(hello["home"], "");
+    let sessions = run._dir.0.join("sessions").join("wb_1");
+    assert_eq!(hello["sessions"], sessions.to_str().unwrap());
+    assert!(sessions.is_dir());
 
     conn.notify(
         "agent/message",
@@ -77,8 +80,11 @@ async fn destroying_the_workbench_stops_the_ducktory_agent() {
             .success()
     };
     assert!(alive());
+    let sessions = run._dir.0.join("sessions").join("wb_1");
+    std::fs::write(sessions.join("a-session"), "x").unwrap();
     conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
         .await;
+    assert!(!sessions.exists());
     for _ in 0..50 {
         if !alive() {
             return;
@@ -124,11 +130,31 @@ async fn the_ducktory_agent_needs_an_api_key_and_says_so() {
         env_file.display()
     ))
     .unwrap();
-    let error = crate::provider::ducktory_env(config.harnesses.ducktory.as_ref().unwrap(), "c")
-        .unwrap_err();
+    let error = crate::provider::ducktory_env(
+        config.harnesses.ducktory.as_ref().unwrap(),
+        "c",
+        std::path::Path::new("/s"),
+    )
+    .unwrap_err();
     assert!(
         error.contains("DUCKTORY_API_KEY") && error.contains("d.env"),
         "{error}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_workbench_id_that_is_not_a_folder_name_is_refused() {
+    let config = crate::config::Config::parse(
+        "matara_url: ws://x\ntoken_file: /t\noffers:\n  - {name: a, capacity: 1, image: i}\nharnesses:\n  ducktory:\n    env_file: /e\n    base_url: http://m/v1\n    models: [m]\n    data_dir: /var/s\n",
+    )
+    .unwrap();
+    let ducktory = config.harnesses.ducktory.as_ref().unwrap();
+    assert_eq!(
+        crate::provider::data_dir(ducktory, "wb_1-a").unwrap(),
+        std::path::PathBuf::from("/var/s/wb_1-a")
+    );
+    for bad in ["", "..", "a/b", "a b"] {
+        assert!(crate::provider::data_dir(ducktory, bad).is_err(), "{bad}");
+    }
 }

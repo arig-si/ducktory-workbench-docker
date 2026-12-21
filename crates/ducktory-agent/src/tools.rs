@@ -10,7 +10,7 @@ const MAX_SECONDS: u64 = 3600;
 const READ_SECONDS: u64 = 120;
 const DEFAULT_LENGTH: u64 = 128 * 1024;
 const MAX_LENGTH: u64 = 512 * 1024;
-pub const RESERVED: [&str; 3] = ["shell", "read", "write"];
+pub const RESERVED: [&str; 4] = ["shell", "read", "write", "retrieve_context"];
 
 pub struct Workbench {
     pub container: Arc<dyn Runner>,

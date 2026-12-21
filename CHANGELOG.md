@@ -17,6 +17,8 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 - `agent/stop` ends a Workbench's agent: the container is restarted, so the agent's processes end and its files stay, and no `agent/exited` follows. The provider keeps more `client/message`s per agent for `agent/attach`: 50,000 messages or 128 MiB by default, set with `kept_messages` and `kept_mebibytes`. (#13)
 - The Ducktory Harness's agent works in the Workbench's container: its `shell`, `read` and `write` tools run in `/workspace` through the Docker API of the provider's host. (#10)
 
+- The Ducktory agent resumes a session: `session/resume` in a new process loads the saved history and goes on with the same cost. Sessions are saved after every message in the agent's data folder, `data_dir` (default `ducktory-data`), one folder per Workbench, which the provider deletes with the Workbench. The agent retries failed model calls, summarizes a long history, and cuts long tool results to a preview the model can retrieve in full; a model's `context_window` is optional. (#14)
+
 ### Fixed
 
 - The Ducktory agent: a failed or clashing MCP tool list fails that prompt with the reason instead of ending the session, and every page of `tools/list` is read. `session/cancel` ends the Turn and stops its commands. A command past its timeout, or left behind by a cancelled Turn, is killed with its children and its output so far is returned; a command that leaves a background process returns when it exits. Output keeps its end as well as its start, `read` takes an offset and length, and a refused `write` says why. The history is repaired after a cancel or error, an unchanged model is accepted after the first prompt, and errors say what happened. (#11)

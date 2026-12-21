@@ -704,6 +704,7 @@ dependencies = [
  "serde_json",
  "strands",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
