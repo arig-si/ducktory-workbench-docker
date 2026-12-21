@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::task::JoinSet;
+use tokio::net::TcpStream;
 use tokio::time::{Instant, MissedTickBehavior, interval};
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::read_token;
 use crate::provider::Provider;
@@ -176,10 +176,19 @@ async fn session(provider: &Arc<Provider>, url: &str, token: &str, timing: &Timi
         return Ended::Failed(e.to_string());
     }
 
+    let ended = talk(&mut ws, provider, timing).await;
+    provider.disconnected();
+    ended
+}
+
+async fn talk(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    provider: &Arc<Provider>,
+    timing: &Timing,
+) -> Ended {
     let deadline = Instant::now() + timing.initialize_within;
     let mut initialized = false;
     let (out, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mut handlers = JoinSet::new();
     let mut ping = interval(timing.ping_every);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ping.tick().await;
@@ -233,19 +242,32 @@ async fn session(provider: &Arc<Provider>, url: &str, token: &str, timing: &Timi
             Incoming::Request(request) if initialized => {
                 let provider = Arc::clone(provider);
                 let out = out.clone();
-                handlers.spawn(async move {
-                    let reply = match provider.handle(&request).await {
+                tokio::spawn(async move {
+                    let reply = provider.handle(&request).await;
+                    let _ = out.send(match reply.result {
                         Ok(result) => rpc::result(&request.id, result),
                         Err(e) => rpc::error(&request.id, &e),
-                    };
-                    let _ = out.send(reply);
+                    });
+                    if let Some(after) = reply.after {
+                        tokio::spawn(after);
+                    }
                 });
             }
             Incoming::Invalid { id, error } => {
                 let _ = out.send(rpc::error(&id, &error));
             }
             Incoming::Reply { id, result } if id == INITIALIZE_ID && !initialized => match result {
-                Ok(_) => initialized = true,
+                Ok(result) => {
+                    let Some(id) = result["workbenchProvider"]["id"].as_str() else {
+                        tracing::error!("the initialize result has no workbenchProvider.id");
+                        return Ended::Closed {
+                            code: None,
+                            initialized,
+                        };
+                    };
+                    provider.connected(id, out.clone()).await;
+                    initialized = true;
+                }
                 Err(error) => tracing::error!(%error, "the server refused initialize"),
             },
             _ => {}

@@ -7,6 +7,8 @@ repository = "https://github.com/arig-si/ducktory-workbench-docker"
 description = "A Ducktory Workbench Provider that supplies Workbenches as Docker containers."
 
 [dependencies]
+async-trait = "0.1.92"
+bollard = "0.22.0"
 futures-util = "0.3.34"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
