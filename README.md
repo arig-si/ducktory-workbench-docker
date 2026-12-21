@@ -1,2 +1,5 @@
 # ducktory-workbench-docker
-A Ducktory Workbench Provider: supplies Workbenches from Docker. To install, start at arig-si/matara-ce
+
+A Ducktory Workbench Provider that supplies Workbenches as Docker containers.
+
+It is under construction; the README grows with the code.
