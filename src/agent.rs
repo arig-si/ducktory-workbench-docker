@@ -98,6 +98,7 @@ pub struct Agent {
     stdin: UnboundedSender<String>,
     lost: Lost,
     lost_once: AtomicBool,
+    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 fn client_message(workbench_id: &str, seq: u64, message: &str) -> String {
@@ -108,8 +109,14 @@ fn client_message(workbench_id: &str, seq: u64, message: &str) -> String {
 }
 
 impl Agent {
-    pub fn start(workbench_id: String, process: Process, limits: Limits, lost: Lost) -> Arc<Agent> {
+    pub fn start(
+        workbench_id: String,
+        mut process: Process,
+        limits: Limits,
+        lost: Lost,
+    ) -> Arc<Agent> {
         let (stdin, mut lines) = unbounded_channel::<String>();
+        let stop = Mutex::new(process.stop.take());
         let agent = Arc::new(Agent {
             workbench_id,
             limits,
@@ -125,12 +132,14 @@ impl Agent {
             stdin,
             lost,
             lost_once: AtomicBool::new(false),
+            stop,
         });
 
         let Process {
             stdin: mut writer,
             stdout,
             exit,
+            ..
         } = process;
         let weak: Weak<Agent> = Arc::downgrade(&agent);
         tokio::spawn(async move {
@@ -226,7 +235,14 @@ impl Agent {
         (self.lost)();
     }
 
+    fn stop_process(&self) {
+        if let Some(stop) = self.stop.lock().unwrap().take() {
+            let _ = stop.send(());
+        }
+    }
+
     pub fn gone(&self) {
+        self.stop_process();
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return;
@@ -313,6 +329,7 @@ impl Agent {
     }
 
     pub fn close(&self) {
+        self.stop_process();
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         state.attached = None;

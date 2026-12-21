@@ -41,6 +41,31 @@ harnesses:
 
 A Harness that is not in `harnesses` gets "Unsupported Harness".
 
+### The Ducktory Harness
+
+`ducktory` is a Harness the provider knows. Its agent, `ducktory-agent`, is not run in the container but by the provider, beside it, and is given the Workbench's container. The provider finds the executable beside its own, or at the path in `DUCKTORY_AGENT`.
+
+```yaml
+harnesses:
+  ducktory:
+    env_file: /etc/matara/ducktory.env   # DUCKTORY_API_KEY=...
+    base_url: https://api.openai.com/v1
+    models:
+      - gpt-5
+      - { id: gpt-5-mini, input: 0.25, output: 2.0, cached_read: 0.025 }
+    max_model_calls: 200
+    turn_timeout_seconds: 7200
+```
+
+| Key | Meaning |
+| --- | --- |
+| `env_file` | Required. The agent's environment, such as `DUCKTORY_API_KEY`. The agent gets nothing else from the provider's environment but the `DOCKER_*` variables. |
+| `base_url` | The OpenAI-compatible API, version included. |
+| `models` | The models Matara can choose from; the first is the default. A price is USD per million tokens (`input`, `output`, `cached_read`, `cached_write`); a model without prices reports no cost. |
+| `max_model_calls`, `turn_timeout_seconds` | Limits of one Turn. Defaults: 200 and 7200. |
+
+The agent gets these as `DUCKTORY_BASE_URL`, `DUCKTORY_MODELS` (JSON), `DUCKTORY_MAX_MODEL_CALLS` and `DUCKTORY_TURN_TIMEOUT_SECONDS`, and the container's id as `DUCKTORY_CONTAINER`.
+
 ## A Workbench image for Claude Code
 
 `images/claude-code/Dockerfile` builds an image for Workbenches that run Claude Code: Node 22, git, ssh, and the stock ACP adapter [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp), pinned to 0.109.1, the version that declares support for MCP servers of type `acp`. The adapter is at `/opt/matara/bin/claude-agent-acp`, and runs as the non-root user `node` with a writable home (`/home/node`) and the working directory `/workspace`. Build it locally; nothing is published:

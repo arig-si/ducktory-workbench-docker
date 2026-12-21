@@ -1,6 +1,7 @@
 mod agent;
 mod config;
 mod docker;
+mod local;
 mod provider;
 mod rpc;
 mod socket;
@@ -12,6 +13,18 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_CONFIG: &str = "/etc/matara/workbench-provider.yaml";
+const AGENT_EXECUTABLE: &str = "ducktory-agent";
+const AGENT_EXECUTABLE_VARIABLE: &str = "DUCKTORY_AGENT";
+
+fn agent_executable() -> PathBuf {
+    if let Some(path) = std::env::var_os(AGENT_EXECUTABLE_VARIABLE) {
+        return PathBuf::from(path);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(AGENT_EXECUTABLE)))
+        .unwrap_or_else(|| PathBuf::from(AGENT_EXECUTABLE))
+}
 
 pub(crate) fn log_filter(spec: Option<&str>) -> EnvFilter {
     let filter = spec
@@ -48,7 +61,8 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let provider = provider::Provider::new(&config, std::sync::Arc::new(engine));
+    let provider =
+        provider::Provider::new(&config, std::sync::Arc::new(engine), agent_executable());
     let run = socket::run(
         provider,
         socket::Settings {

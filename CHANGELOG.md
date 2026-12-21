@@ -12,6 +12,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 - The README says what the provider is, how to configure and run it, and how it reacts to the server's closing codes. (#5)
 - The repository skeleton: a Rust crate and CI. (#1)
 - An image for Claude Code Workbenches (`images/claude-code`): Node, git and the ACP adapter `@agentclientprotocol/claude-agent-acp` 0.109.1, run as a non-root user, with an example configuration. (#7)
+- `harnesses.ducktory` configures the Ducktory Harness, an agent the provider runs itself beside the provider, not in the container: `env_file`, `base_url`, `models` (with optional prices), `max_model_calls` and `turn_timeout_seconds`. `agent/start` with `"harness":"ducktory"` runs the `ducktory-agent` executable that lies beside the provider (or the one in `DUCKTORY_AGENT`) and hands it these settings and the container's id in its environment. (#8)
 
 ### Fixed
 

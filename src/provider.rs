@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -7,10 +8,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, Delivery, Limits};
-use crate::config::{Config, Harness, Offer, read_env_file};
+use crate::config::{Config, Ducktory, Harnesses, Offer, read_env_file};
 use crate::docker::{
     ContainerSpec, Docker, ExecSpec, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL,
 };
+use crate::local;
 use crate::rpc::{
     self, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError, UNKNOWN_AGENT,
     UNKNOWN_OFFER, UNKNOWN_WORKBENCH, UNSUPPORTED_HARNESS,
@@ -91,12 +93,38 @@ struct Inner {
 
 pub struct Provider {
     offers: Vec<Offer>,
-    harnesses: BTreeMap<String, Harness>,
+    harnesses: Harnesses,
+    agent_executable: PathBuf,
     limits: Limits,
     offers_json: Value,
     docker: Arc<dyn Docker>,
     inner: Mutex<Inner>,
     adopted: tokio::sync::Mutex<Option<String>>,
+}
+
+fn ducktory_env(ducktory: &Ducktory, container: &str) -> Result<Vec<(String, String)>, String> {
+    let mut env: Vec<(String, String)> = read_env_file(&ducktory.env_file)?
+        .into_iter()
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+        })
+        .collect();
+    let models = serde_json::to_string(&ducktory.models).map_err(|e| e.to_string())?;
+    env.extend([
+        ("DUCKTORY_CONTAINER".into(), container.to_string()),
+        ("DUCKTORY_BASE_URL".into(), ducktory.base_url.clone()),
+        ("DUCKTORY_MODELS".into(), models),
+        (
+            "DUCKTORY_MAX_MODEL_CALLS".into(),
+            ducktory.max_model_calls.to_string(),
+        ),
+        (
+            "DUCKTORY_TURN_TIMEOUT_SECONDS".into(),
+            ducktory.turn_timeout_seconds.to_string(),
+        ),
+    ]);
+    Ok(env)
 }
 
 fn string_param(params: &Value, name: &str) -> Result<String, RpcError> {
@@ -107,11 +135,20 @@ fn string_param(params: &Value, name: &str) -> Result<String, RpcError> {
 }
 
 impl Provider {
-    pub fn new(config: &Config, docker: Arc<dyn Docker>) -> Arc<Provider> {
-        Provider::with_limits(config, docker, Limits::default())
+    pub fn new(
+        config: &Config,
+        docker: Arc<dyn Docker>,
+        agent_executable: PathBuf,
+    ) -> Arc<Provider> {
+        Provider::with_limits(config, docker, agent_executable, Limits::default())
     }
 
-    pub fn with_limits(config: &Config, docker: Arc<dyn Docker>, limits: Limits) -> Arc<Provider> {
+    pub fn with_limits(
+        config: &Config,
+        docker: Arc<dyn Docker>,
+        agent_executable: PathBuf,
+        limits: Limits,
+    ) -> Arc<Provider> {
         let offers = config
             .offers
             .iter()
@@ -120,6 +157,7 @@ impl Provider {
         Arc::new(Provider {
             offers: config.offers.clone(),
             harnesses: config.harnesses.clone(),
+            agent_executable,
             limits,
             offers_json: json!({ "offers": offers }),
             docker,
@@ -422,20 +460,28 @@ impl Provider {
                 _ => return Err(RpcError::internal("The Workbench is not ready")),
             }
         };
-        let harness = self
-            .harnesses
-            .get(&harness_name)
-            .ok_or(RpcError::new(UNSUPPORTED_HARNESS))?;
-        let env = match &harness.env_file {
-            Some(path) => read_env_file(path).map_err(RpcError::internal)?,
-            None => Vec::new(),
+        let process = if harness_name == "ducktory"
+            && let Some(ducktory) = &self.harnesses.ducktory
+        {
+            let env = ducktory_env(ducktory, &container).map_err(RpcError::internal)?;
+            local::spawn(&self.agent_executable, &env).map_err(RpcError::internal)?
+        } else {
+            let harness = self
+                .harnesses
+                .commands
+                .get(&harness_name)
+                .ok_or(RpcError::new(UNSUPPORTED_HARNESS))?;
+            let env = match &harness.env_file {
+                Some(path) => read_env_file(path).map_err(RpcError::internal)?,
+                None => Vec::new(),
+            };
+            let spec = ExecSpec {
+                container_id: container,
+                command: harness.command.clone(),
+                env,
+            };
+            self.docker.exec(&spec).await.map_err(RpcError::internal)?
         };
-        let spec = ExecSpec {
-            container_id: container,
-            command: harness.command.clone(),
-            env,
-        };
-        let process = self.docker.exec(&spec).await.map_err(RpcError::internal)?;
         let provider = Arc::clone(self);
         let workbench_id = id.clone();
         let lost = Arc::new(move || {
