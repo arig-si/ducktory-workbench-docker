@@ -14,7 +14,15 @@ The agent's own tools act in the Workbench's container, through the Docker API (
 
 Each command is tagged with an environment variable, and killing finds the processes by it in `/proc`, so the image needs `sh`, `tr` and `grep`. A cancelled Turn (`session/cancel`) or a lost connection kills what the Turn started the same way.
 
-Output keeps its first and last 64 KiB per stream and says how much was cut. The tools of MCP servers come on top of these; one that has the name of an own tool, or an unusable name, fails the prompt with the reason (the session stays usable), and every page of `tools/list` is read.
+Output keeps its first and last 64 KiB per stream and says how much was cut; a long result is cut again for the model, see below. The tools of MCP servers come on top of these; one that has the name of an own tool, or an unusable name, fails the prompt with the reason (the session stays usable), and every page of `tools/list` is read.
+
+## Sessions
+
+`session/new` answers with a session id the agent made up. After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in `DUCKTORY_SESSIONS_DIR`. A new process answers `initialize` with `sessionCapabilities.resume` and `session/resume` loads that session: the history and the running cost go on where they stopped, nothing is replayed, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
+
+## Long conversations and retries
+
+Strands' automatic context management keeps the history within the model's context: tool results over about 1,500 tokens are cut to a preview (the model can read the rest with the `retrieve_context` tool), and the oldest messages are summarized once the context is 85 % full. A failed model call (a throttle or a network error) is retried by Strands' default strategy, within the Turn timeout.
 
 ## Model and cost
 
@@ -34,7 +42,8 @@ A Turn ends with an error after `DUCKTORY_MAX_MODEL_CALLS` model calls or `DUCKT
 | `DUCKTORY_API_KEY` | The model API key. |
 | `DUCKTORY_BASE_URL` | The OpenAI-compatible API, version included. |
 | `DUCKTORY_API` | `responses` (default) or `chat`. |
-| `DUCKTORY_MODELS` | JSON: `[{"id": "...", "input": 1.0, "output": 2.0, "cached_read": 0.1, "cached_write": 1.25}]`, prices in USD per million tokens, all optional. |
+| `DUCKTORY_MODELS` | JSON: `[{"id": "...", "input": 1.0, "output": 2.0, "cached_read": 0.1, "cached_write": 1.25, "context_window": 128000}]`, prices in USD per million tokens, all optional, and the context size in tokens. |
+| `DUCKTORY_SESSIONS_DIR` | The folder the sessions are saved in. |
 | `DUCKTORY_MAX_MODEL_CALLS` | Model calls allowed in one Turn. |
 | `DUCKTORY_TURN_TIMEOUT_SECONDS` | Seconds allowed for one Turn. |
 

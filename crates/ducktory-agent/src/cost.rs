@@ -74,6 +74,7 @@ mod tests {
             output,
             cached_read: read,
             cached_write: None,
+            context_window: None,
         }
     }
 

@@ -7,17 +7,19 @@ use agent_client_protocol::{
             AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Cost,
             InitializeRequest, InitializeResponse, McpCapabilities, McpServer, McpServerAcpId,
             NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-            SessionCapabilities, SessionConfigKind, SessionConfigOption,
-            SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelect,
-            SessionConfigSelectOption, SessionId, SessionNotification,
-            SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-            SetSessionConfigOptionResponse, StopReason, SystemPromptMode, TextContent, UsageUpdate,
+            ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigKind,
+            SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+            SessionConfigSelect, SessionConfigSelectOption, SessionId, SessionNotification,
+            SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+            SystemPrompt, SystemPromptMode, TextContent, UsageUpdate,
         },
     },
 };
 use std::{sync::Arc, sync::Mutex as StdMutex};
 use strands::{
     AfterModelCallEvent, InvokeLimits, InvokeOptions,
+    context_manager::ContextManagerStrategy,
     models::openai::{OpenAIApi, OpenAIClientConfig, OpenAIModel},
     models::streaming::Usage as ModelUsage,
 };
@@ -27,12 +29,12 @@ mod container;
 mod cost;
 mod error;
 mod mcp;
+mod session;
 mod settings;
 mod tools;
 
 use settings::{Api, Settings};
 
-const SESSION: &str = "1";
 const MODEL_OPTION: &str = "model";
 
 #[derive(PartialEq)]
@@ -50,6 +52,8 @@ struct Meter {
 
 struct Session {
     phase: Phase,
+    id: String,
+    resumed: bool,
     model: String,
     system_prompt: Option<String>,
     agent: Option<strands::Agent>,
@@ -57,36 +61,87 @@ struct Session {
     meter: Arc<StdMutex<Meter>>,
 }
 
-fn build_agent(
+async fn build_agent(
     settings: &Settings,
     bench: Arc<tools::Workbench>,
-    model_id: &str,
+    model: &settings::Model,
     system_prompt: Option<String>,
+    session_id: &str,
+    resumed: bool,
 ) -> Result<strands::Agent, strands::Error> {
     let config = OpenAIClientConfig::builder()
         .base_url(settings.base_url.clone())
-        .max_retries(0)
         .build();
     let api = match settings.api {
         Api::Chat => OpenAIApi::Chat,
         Api::Responses => OpenAIApi::Responses,
     };
     let model = OpenAIModel::builder()
-        .model_id(model_id.to_owned())
+        .model_id(model.id.clone())
+        .maybe_context_window_limit(model.context_window)
         .api(api)
         .api_key(settings.api_key.clone())
         .client_config(config)
         .build()?;
     let mut agent = strands::Agent::builder()
         .model(model)
-        .retry_strategy(vec![])
+        .context_manager(ContextManagerStrategy::Auto)
+        .session_manager(session::manager(&settings.sessions_dir, session_id)?)
         .printer(false)
         .tools(bench.tools())
         .build()?;
+    agent.initialize().await?;
+    if resumed {
+        session::close_open_tool_calls(agent.messages_mut());
+    }
     if let Some(text) = system_prompt {
         agent.set_system_prompt(Some(text.into()));
     }
     Ok(agent)
+}
+
+async fn save(agent: &strands::Agent) {
+    if let Some(manager) = agent.session_manager()
+        && let Err(e) = manager.save_snapshot(agent.local(), true).await
+    {
+        eprintln!("The session cannot be saved: {e}");
+    }
+}
+
+fn open(
+    slot: &mut Session,
+    cwd: &std::path::Path,
+    servers: Vec<McpServer>,
+    system_prompt: Option<SystemPrompt>,
+    id: String,
+    resumed: bool,
+) -> Result<(), Error> {
+    if servers
+        .iter()
+        .any(|server| !matches!(server, McpServer::Acp(_)))
+        || cwd.to_str() != Some("/workspace")
+        || slot.phase != Phase::Ready
+    {
+        return Err(Error::invalid_params());
+    }
+    if let Some(instructions) = system_prompt {
+        let [ContentBlock::Text(block)] = instructions.content.as_slice() else {
+            return Err(Error::invalid_params());
+        };
+        if instructions.mode != SystemPromptMode::Append {
+            return Err(Error::invalid_params());
+        }
+        slot.system_prompt = Some(block.text.clone());
+    }
+    for server in servers {
+        if let McpServer::Acp(server) = server {
+            slot.servers.push(server.server_id);
+        }
+    }
+    slot.id = id;
+    slot.resumed = resumed;
+    slot.phase = Phase::Open;
+    Ok(())
 }
 
 fn model_option(settings: &Settings, current: &str) -> SessionConfigOption {
@@ -142,6 +197,10 @@ async fn run(
                 return Ok(());
             };
             meter.dollars += dollars;
+            event
+                .agent()
+                .app_state()
+                .set(session::COST_KEY, meter.dollars)?;
             let used = usage.input_tokens
                 + usage.cached_read_tokens.unwrap_or(0)
                 + usage.cached_write_tokens.unwrap_or(0);
@@ -209,6 +268,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let state = Arc::new(Mutex::new(Session {
         phase: Phase::Starting,
+        id: String::new(),
+        resumed: false,
         model: settings.models[0].id.clone(),
         system_prompt: None,
         agent: None,
@@ -221,10 +282,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (cancel, _) = watch::channel(0u64);
     let cancel = Arc::new(cancel);
     let cancel_on_notification = cancel.clone();
+    let cancel_state = state.clone();
     let initialize = state.clone();
     let new_session = state.clone();
     let configure = state.clone();
+    let resume_session = state.clone();
     let new_settings = settings.clone();
+    let resume_settings = settings.clone();
     let configure_settings = settings.clone();
     Agent
         .v1()
@@ -241,6 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         AgentCapabilities::new()
                             .session_capabilities(
                                 SessionCapabilities::new()
+                                    .resume(SessionResumeCapabilities::new())
                                     .system_prompt(SessionSystemPromptCapabilities::new()),
                             )
                             .mcp_capabilities(McpCapabilities::new().acp(true)),
@@ -252,32 +317,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on_receive_request(
             async move |r: NewSessionRequest, responder, _cx| {
                 let mut slot = new_session.lock().await;
-                if r.mcp_servers
-                    .iter()
-                    .any(|server| !matches!(server, McpServer::Acp(_)))
-                    || r.cwd.to_str() != Some("/workspace")
-                    || slot.phase != Phase::Ready
-                {
+                let id = session::new_id();
+                if let Err(e) = open(
+                    &mut slot,
+                    &r.cwd,
+                    r.mcp_servers,
+                    r.system_prompt,
+                    id.clone(),
+                    false,
+                ) {
+                    return responder.respond_with_error(e);
+                }
+                responder.respond(
+                    NewSessionResponse::new(SessionId::new(id))
+                        .config_options(vec![model_option(&new_settings, &slot.model)]),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |r: ResumeSessionRequest, responder, _cx| {
+                let mut slot = resume_session.lock().await;
+                let id = r.session_id.to_string();
+                if !session::exists(&resume_settings.sessions_dir, &id) {
                     return responder.respond_with_error(Error::invalid_params());
                 }
-                if let Some(instructions) = r.system_prompt {
-                    let [ContentBlock::Text(block)] = instructions.content.as_slice() else {
-                        return responder.respond_with_error(Error::invalid_params());
-                    };
-                    if instructions.mode != SystemPromptMode::Append {
-                        return responder.respond_with_error(Error::invalid_params());
-                    }
-                    slot.system_prompt = Some(block.text.clone());
+                if let Err(e) = open(&mut slot, &r.cwd, r.mcp_servers, r.system_prompt, id, true) {
+                    return responder.respond_with_error(e);
                 }
-                for server in r.mcp_servers {
-                    if let McpServer::Acp(server) = server {
-                        slot.servers.push(server.server_id);
-                    }
-                }
-                slot.phase = Phase::Open;
                 responder.respond(
-                    NewSessionResponse::new(SessionId::new(SESSION))
-                        .config_options(vec![model_option(&new_settings, &slot.model)]),
+                    ResumeSessionResponse::new()
+                        .config_options(vec![model_option(&resume_settings, &slot.model)]),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -290,7 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let value = value.to_string();
                 let unchanged = value == slot.model;
-                if r.session_id.to_string() != SESSION
+                if r.session_id.to_string() != slot.id
                     || r.config_id.to_string() != MODEL_OPTION
                     || !matches!(slot.phase, Phase::Open | Phase::Busy)
                     || !configure_settings.models.iter().any(|m| m.id == value)
@@ -312,18 +382,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return responder.respond_with_error(Error::invalid_params());
                 };
                 let mut slot = state.lock().await;
-                if r.session_id.to_string() != SESSION || slot.phase != Phase::Open {
+                if r.session_id.to_string() != slot.id || slot.phase != Phase::Open {
                     return responder.respond_with_error(Error::invalid_params());
                 }
+                let model = settings
+                    .models
+                    .iter()
+                    .find(|m| m.id == slot.model)
+                    .cloned()
+                    .expect("the selected model is configured");
                 let mut agent = match slot.agent.take() {
                     Some(agent) => agent,
                     None => match build_agent(
                         &settings,
                         bench.clone(),
-                        &slot.model,
+                        &model,
                         slot.system_prompt.clone(),
-                    ) {
-                        Ok(agent) => agent,
+                        &slot.id,
+                        slot.resumed,
+                    )
+                    .await
+                    {
+                        Ok(agent) => {
+                            if let Ok(Some(dollars)) =
+                                agent.app_state().get::<f64>(session::COST_KEY)
+                            {
+                                slot.meter.lock().unwrap().dollars = dollars;
+                            }
+                            agent
+                        }
                         Err(e) => {
                             return responder.respond_with_error(error::failure(
                                 "The agent cannot be built",
@@ -336,12 +423,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 slot.phase = Phase::Busy;
                 let servers = std::mem::take(&mut slot.servers);
                 let meter = slot.meter.clone();
-                let model = settings
-                    .models
-                    .iter()
-                    .find(|m| m.id == slot.model)
-                    .cloned()
-                    .expect("the selected model is configured");
                 let session = state.clone();
                 let settings = settings.clone();
                 drop(slot);
@@ -380,6 +461,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await;
                         if !matches!(ended, Ok(Ended::Answered(..))) {
                             agent.messages_mut().truncate(history);
+                            save(&agent).await;
                         }
                         ended
                     }
@@ -416,7 +498,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .on_receive_notification(
             async move |n: CancelNotification, _cx| {
-                if n.session_id.to_string() == SESSION {
+                if n.session_id.to_string() == cancel_state.lock().await.id {
                     cancel_on_notification.send_modify(|count| *count += 1);
                 }
                 Ok(())

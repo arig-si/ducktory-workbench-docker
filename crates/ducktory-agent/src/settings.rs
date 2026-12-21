@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use serde::Deserialize;
 
@@ -9,6 +9,7 @@ pub struct Model {
     pub output: Option<f64>,
     pub cached_read: Option<f64>,
     pub cached_write: Option<f64>,
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,6 +27,7 @@ pub struct Settings {
     pub models: Vec<Model>,
     pub max_model_calls: u32,
     pub turn_timeout: Duration,
+    pub sessions_dir: PathBuf,
 }
 
 impl Settings {
@@ -64,6 +66,7 @@ impl Settings {
             max_model_calls: u32::try_from(number("DUCKTORY_MAX_MODEL_CALLS")?)
                 .map_err(|_| "DUCKTORY_MAX_MODEL_CALLS is too large".to_string())?,
             turn_timeout: Duration::from_secs(number("DUCKTORY_TURN_TIMEOUT_SECONDS")?),
+            sessions_dir: PathBuf::from(need("DUCKTORY_SESSIONS_DIR")?),
         })
     }
 }
@@ -81,13 +84,17 @@ mod tests {
         }
     }
 
-    const FULL: [(&str, &str); 6] = [
+    const FULL: [(&str, &str); 7] = [
         ("DUCKTORY_CONTAINER", "abc123"),
         ("DUCKTORY_API_KEY", "sk-1\n"),
         ("DUCKTORY_BASE_URL", "https://x/v1"),
-        ("DUCKTORY_MODELS", r#"[{"id":"a"},{"id":"b","input":1.5}]"#),
+        (
+            "DUCKTORY_MODELS",
+            r#"[{"id":"a"},{"id":"b","input":1.5,"context_window":128000}]"#,
+        ),
         ("DUCKTORY_MAX_MODEL_CALLS", "200"),
         ("DUCKTORY_TURN_TIMEOUT_SECONDS", "7200"),
+        ("DUCKTORY_SESSIONS_DIR", "/s/wb"),
     ];
 
     #[test]
@@ -98,6 +105,8 @@ mod tests {
         assert_eq!(settings.api, Api::Responses);
         assert_eq!(settings.models[1].input, Some(1.5));
         assert_eq!(settings.models[0].output, None);
+        assert_eq!(settings.models[1].context_window, Some(128000));
+        assert_eq!(settings.sessions_dir, PathBuf::from("/s/wb"));
         assert_eq!(settings.max_model_calls, 200);
         assert_eq!(settings.turn_timeout, Duration::from_secs(7200));
     }

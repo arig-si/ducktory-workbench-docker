@@ -112,6 +112,7 @@ struct Acp {
     sent: u64,
     received: u64,
     next: u64,
+    session: String,
 }
 
 impl Acp {
@@ -151,7 +152,7 @@ impl Acp {
     async fn prompt(&mut self, text: &str) -> Value {
         self.call(
             "session/prompt",
-            json!({"sessionId": "1", "prompt": [{"type": "text", "text": text}]}),
+            json!({"sessionId": self.session, "prompt": [{"type": "text", "text": text}]}),
         )
         .await
     }
@@ -212,10 +213,11 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     std::fs::write(&env_file, "DUCKTORY_API_KEY=sk-real-agent\n").unwrap();
     let server = Server::start().await;
     let config = Config::parse(&format!(
-        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, capacity: 1, image: \"alpine:3\"}}\nharnesses:\n  ducktory:\n    env_file: {}\n    base_url: {url}\n    api: chat\n    models: [m]\n",
+        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, capacity: 1, image: \"alpine:3\"}}\nharnesses:\n  ducktory:\n    env_file: {}\n    base_url: {url}\n    api: chat\n    models: [m]\n    sessions_dir: {}\n",
         server.url,
         token_file.display(),
-        env_file.display()
+        env_file.display(),
+        dir.0.join("sessions").display()
     ))
     .unwrap();
     let provider = Provider::new(&config, engine.clone(), agent);
@@ -255,6 +257,7 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
         sent: 0,
         received: 0,
         next: 0,
+        session: String::new(),
     };
     let init = acp
         .call(
@@ -273,6 +276,7 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
         )
         .await;
     assert_eq!(new["result"]["configOptions"][0]["category"], "model");
+    acp.session = new["result"]["sessionId"].as_str().unwrap().to_string();
 
     let first = acp.prompt("first").await;
     assert_eq!(first["result"]["stopReason"], "end_turn", "{first}");
@@ -290,11 +294,13 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
 
     acp.next += 1;
     let id = acp.next;
-    acp.send(json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": "1", "prompt": [{"type": "text", "text": "second"}]}}))
+    acp.send(json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": acp.session, "prompt": [{"type": "text", "text": "second"}]}}))
         .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    acp.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "1"}}))
-        .await;
+    acp.send(
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": acp.session}}),
+    )
+    .await;
     let cancelled = acp.answer(id).await;
     assert_eq!(
         cancelled["result"]["stopReason"], "cancelled",
