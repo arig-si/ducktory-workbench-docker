@@ -23,10 +23,12 @@ use strands::{
 };
 use tokio::sync::Mutex;
 
+mod container;
 mod cost;
 mod error;
 mod mcp;
 mod settings;
+mod tools;
 
 use settings::{Api, Settings};
 
@@ -57,6 +59,7 @@ struct Session {
 
 fn build_agent(
     settings: &Settings,
+    bench: Arc<tools::Workbench>,
     model_id: &str,
     system_prompt: Option<String>,
 ) -> Result<strands::Agent, strands::Error> {
@@ -78,6 +81,7 @@ fn build_agent(
         .model(model)
         .retry_strategy(vec![])
         .printer(false)
+        .tools(bench.tools())
         .build()?;
     if let Some(text) = system_prompt {
         agent.set_system_prompt(Some(text.into()));
@@ -168,6 +172,9 @@ async fn run(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(Settings::from_env()?);
+    let bench = Arc::new(tools::Workbench {
+        container: Arc::new(container::Container::connect(settings.container.clone())?),
+    });
     let state = Arc::new(Mutex::new(Session {
         phase: Phase::Starting,
         model: settings.models[0].id.clone(),
@@ -274,7 +281,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut agent = match slot.agent.take() {
                     Some(agent) => agent,
-                    None => match build_agent(&settings, &slot.model, slot.system_prompt.clone()) {
+                    None => match build_agent(
+                        &settings,
+                        bench.clone(),
+                        &slot.model,
+                        slot.system_prompt.clone(),
+                    ) {
                         Ok(agent) => agent,
                         Err(_) => return responder.respond_with_error(Error::internal_error()),
                     },

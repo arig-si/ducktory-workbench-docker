@@ -99,6 +99,7 @@ const MODELS: &str = r#"[{"id":"small","input":1.0,"output":2.0},{"id":"big","in
 
 fn settings(model: &Model) -> Vec<(&'static str, String)> {
     vec![
+        ("DUCKTORY_CONTAINER", "none".into()),
         ("DUCKTORY_API_KEY", "sk-test".into()),
         ("DUCKTORY_BASE_URL", model.url.clone()),
         ("DUCKTORY_API", "chat".into()),
@@ -377,4 +378,126 @@ async fn it_does_not_start_without_its_settings() {
         .spawn()
         .unwrap();
     assert!(!child.wait().await.unwrap().success());
+}
+
+mod docker {
+    use super::*;
+    use bollard::Docker;
+    use bollard::exec::{CreateExecOptions, StartExecResults};
+    use bollard::models::ContainerCreateBody;
+    use bollard::query_parameters::{
+        CreateContainerOptions, CreateImageOptionsBuilder, RemoveContainerOptionsBuilder,
+    };
+    use futures_util::StreamExt;
+
+    async fn sh(docker: &Docker, id: &str, command: &str) -> String {
+        let options = CreateExecOptions {
+            attach_stdout: Some(true),
+            cmd: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                command.to_string(),
+            ]),
+            ..Default::default()
+        };
+        let exec = docker.create_exec(id, options).await.unwrap();
+        let StartExecResults::Attached { mut output, .. } =
+            docker.start_exec(&exec.id, None).await.unwrap()
+        else {
+            panic!("not attached");
+        };
+        let mut text = String::new();
+        while let Some(frame) = output.next().await {
+            text.push_str(&frame.unwrap().to_string());
+        }
+        text
+    }
+
+    struct Gone(Docker, String);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let (docker, id) = (self.0.clone(), self.1.clone());
+            let _ = std::thread::spawn(move || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    let options = RemoveContainerOptionsBuilder::default().force(true).build();
+                    let _ = docker.remove_container(&id, Some(options)).await;
+                })
+            })
+            .join();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn its_tools_act_in_the_container_in_workspace() {
+        let docker = Docker::connect_with_local_defaults().unwrap();
+        let mut pull = docker.create_image(
+            Some(
+                CreateImageOptionsBuilder::default()
+                    .from_image("alpine")
+                    .tag("3")
+                    .build(),
+            ),
+            None,
+            None,
+        );
+        while let Some(progress) = pull.next().await {
+            progress.unwrap();
+        }
+        let body = ContainerCreateBody {
+            image: Some("alpine:3".into()),
+            entrypoint: Some(vec!["tail".into()]),
+            cmd: Some(vec!["-f".into(), "/dev/null".into()]),
+            ..Default::default()
+        };
+        let id = docker
+            .create_container(None::<CreateContainerOptions>, body)
+            .await
+            .unwrap()
+            .id;
+        let _gone = Gone(docker.clone(), id.clone());
+        docker.start_container(&id, None).await.unwrap();
+        sh(&docker, &id, "mkdir -p /workspace").await;
+
+        let model = fake_model(vec![
+            tool_reply(
+                "shell",
+                "{\"command\":\"echo one > a.txt && pwd && exit 3\"}",
+                1,
+                1,
+            ),
+            tool_reply(
+                "write",
+                "{\"path\":\"sub/b.txt\",\"content\":\"two\\nlines\\n\"}",
+                1,
+                1,
+            ),
+            tool_reply("read", "{\"path\":\"sub/b.txt\"}", 1, 1),
+            text_reply("done", 1, 1),
+        ])
+        .await;
+        let mut env = settings(&model);
+        env.retain(|(name, _)| *name != "DUCKTORY_CONTAINER");
+        env.push(("DUCKTORY_CONTAINER", id.clone()));
+        for name in ["DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"] {
+            if let Ok(value) = std::env::var(name) {
+                env.push((Box::leak(name.to_string().into_boxed_str()), value));
+            }
+        }
+        let mut client = Client::start(env);
+        client.open(false).await;
+        let answer = client.prompt("work").await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        let requests = model.requests.lock().unwrap().clone();
+        let shell_result = requests[1].to_string();
+        assert!(shell_result.contains("/workspace"), "{shell_result}");
+        assert!(shell_result.contains("exit code 3"), "{shell_result}");
+        assert!(requests[3].to_string().contains("two\\nlines"));
+        assert_eq!(sh(&docker, &id, "cat /workspace/a.txt").await, "one\n");
+        assert_eq!(
+            sh(&docker, &id, "cat /workspace/sub/b.txt").await,
+            "two\nlines\n"
+        );
+    }
 }

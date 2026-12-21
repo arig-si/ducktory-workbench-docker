@@ -19,6 +19,7 @@ pub enum Api {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    pub container: String,
     pub api_key: String,
     pub base_url: String,
     pub api: Api,
@@ -55,6 +56,7 @@ impl Settings {
             Some(other) => return Err(format!("DUCKTORY_API is {other}, not chat or responses")),
         };
         Ok(Settings {
+            container: need("DUCKTORY_CONTAINER")?,
             api_key: need("DUCKTORY_API_KEY")?.trim().to_string(),
             base_url: need("DUCKTORY_BASE_URL")?,
             api,
@@ -79,7 +81,8 @@ mod tests {
         }
     }
 
-    const FULL: [(&str, &str); 5] = [
+    const FULL: [(&str, &str); 6] = [
+        ("DUCKTORY_CONTAINER", "abc123"),
         ("DUCKTORY_API_KEY", "sk-1\n"),
         ("DUCKTORY_BASE_URL", "https://x/v1"),
         ("DUCKTORY_MODELS", r#"[{"id":"a"},{"id":"b","input":1.5}]"#),
@@ -90,6 +93,7 @@ mod tests {
     #[test]
     fn settings_come_from_the_environment() {
         let settings = Settings::from_lookup(lookup(&FULL)).unwrap();
+        assert_eq!(settings.container, "abc123");
         assert_eq!(settings.api_key, "sk-1");
         assert_eq!(settings.api, Api::Responses);
         assert_eq!(settings.models[1].input, Some(1.5));

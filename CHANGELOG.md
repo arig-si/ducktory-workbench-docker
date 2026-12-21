@@ -13,7 +13,8 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 - The repository skeleton: a Rust crate and CI. (#1)
 - An image for Claude Code Workbenches (`images/claude-code`): Node, git and the ACP adapter `@agentclientprotocol/claude-agent-acp` 0.109.1, run as a non-root user, with an example configuration. (#7)
 - `harnesses.ducktory` configures the Ducktory Harness, an agent the provider runs itself beside the provider, not in the container: `env_file`, `base_url`, `models` (with optional prices), `max_model_calls` and `turn_timeout_seconds`. `agent/start` with `"harness":"ducktory"` runs the `ducktory-agent` executable that lies beside the provider (or the one in `DUCKTORY_AGENT`) and hands it these settings and the container's id in its environment. (#8)
-- `ducktory-agent`, the agent of the Ducktory Harness, is a crate of this repository. It speaks ACP on stdio, declares `agentCapabilities.mcpCapabilities.acp` and uses the MCP servers Matara offers in `session/new`. Matara chooses its model with `session/set_config_option`, among the configured `models`. It calls an OpenAI-compatible API (`api: chat` or `responses`) and reports the session's cost, from the configured prices, as ACP `usage_update`. It has no tools for the container yet. (#9)
+- `ducktory-agent`, the agent of the Ducktory Harness, is a crate of this repository. It speaks ACP on stdio, declares `agentCapabilities.mcpCapabilities.acp` and uses the MCP servers Matara offers in `session/new`. Matara chooses its model with `session/set_config_option`, among the configured `models`. It calls an OpenAI-compatible API (`api: chat` or `responses`) and reports the session's cost, from the configured prices, as ACP `usage_update`. (#9)
+- The Ducktory Harness's agent works in the Workbench's container: its `shell`, `read` and `write` tools run in `/workspace` through the Docker API of the provider's host. (#10)
 
 ### Fixed
 
