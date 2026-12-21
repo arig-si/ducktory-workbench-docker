@@ -310,7 +310,8 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     let third = acp.prompt("third").await;
     assert_eq!(third["result"]["stopReason"], "end_turn", "{third}");
     let last = requests.lock().unwrap()[3].to_string();
-    assert!(!last.contains("sleep 312"), "{last}");
+    assert!(last.contains("the command was killed"), "{last}");
+    assert!(last.contains("Cancelled by user"), "{last}");
     for _ in 0..30 {
         let left = container_output(&engine, &container, "ps | grep -c '[s]leep 31'; true").await;
         if left.trim() == "0" {

@@ -129,6 +129,7 @@ struct McpMode {
     fail_lists: usize,
     names: Option<Vec<&'static str>>,
     paged: bool,
+    hold_calls: bool,
 }
 
 const MODELS: &str = r#"[{"id":"small","input":1.0,"output":2.0},{"id":"big","input":10.0,"output":20.0,"cached_read":1.0},{"id":"free"}]"#;
@@ -325,6 +326,9 @@ impl Client {
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["method"] == "mcp/message" {
                 self.mcp_calls.push(message["params"].clone());
+                if self.mcp.hold_calls && message["params"]["method"] == "tools/call" {
+                    continue;
+                }
                 let reply = self.mcp(&message["params"]);
                 self.send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
                     .await;
@@ -541,7 +545,7 @@ async fn mcp_tools_are_listed_across_all_pages() {
 }
 
 #[tokio::test]
-async fn a_cancelled_turn_ends_as_cancelled_and_leaves_no_trace_in_the_history() {
+async fn a_cancelled_turn_ends_as_cancelled_and_the_model_is_told_next_time() {
     let model = fake_model(vec![
         Reply::After(Duration::from_secs(30), text_reply("too late", 1, 1)),
         Reply::Sse(text_reply("second answer", 1, 1)),
@@ -561,7 +565,8 @@ async fn a_cancelled_turn_ends_as_cancelled_and_leaves_no_trace_in_the_history()
     assert_eq!(client.said(), "second answer");
     let request = model.requests.lock().unwrap()[1].to_string();
     assert!(request.contains("second prompt"));
-    assert!(!request.contains("first prompt"), "{request}");
+    assert!(request.contains("first prompt"), "{request}");
+    assert!(request.contains("Cancelled by user"), "{request}");
 }
 
 #[tokio::test]
@@ -872,7 +877,8 @@ mod docker {
         let answer = client.prompt("second prompt").await;
         assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
         let request = model.requests.lock().unwrap()[1].to_string();
-        assert!(!request.contains("tool_calls"), "{request}");
+        assert!(request.contains("the command was killed"), "{request}");
+        assert!(request.contains("Cancelled by user"), "{request}");
     }
 
     #[tokio::test]
@@ -1116,4 +1122,109 @@ async fn a_long_conversation_is_summarized_when_the_model_context_is_nearly_full
         "{} requests, none asked for a summary",
         requests.len()
     );
+}
+
+fn updates<'a>(client: &'a Client, kind: &str) -> Vec<&'a Value> {
+    client
+        .notifications
+        .iter()
+        .map(|n| &n["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == kind)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_turn_reports_text_and_tool_calls_while_it_happens() {
+    let model = fake_model(vec![
+        tool_reply("echo", "{\"text\":\"hi\"}", 1, 1),
+        text_reply("All done.", 1, 1),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(true).await;
+    let answer = client.prompt("echo hi").await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let started = updates(&client, "tool_call");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["toolCallId"], "call_1");
+    assert_eq!(started[0]["title"], "echo");
+    assert_eq!(started[0]["status"], "in_progress");
+    assert_eq!(started[0]["rawInput"], json!({"text": "hi"}));
+    let finished = updates(&client, "tool_call_update");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["status"], "completed");
+    assert!(finished[0].to_string().contains("echo: hi"));
+    assert_eq!(client.said(), "All done.");
+    let order: Vec<&str> = client
+        .notifications
+        .iter()
+        .filter_map(|n| n["params"]["update"]["sessionUpdate"].as_str())
+        .filter(|k| ["tool_call", "tool_call_update", "agent_message_chunk"].contains(k))
+        .collect();
+    assert_eq!(
+        order,
+        ["tool_call", "tool_call_update", "agent_message_chunk"]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_tool_call_is_reported_as_failed() {
+    let model = fake_model(vec![
+        tool_reply("nope", "{}", 1, 1),
+        text_reply("Sorry.", 1, 1),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    client.prompt("go").await;
+    let finished = updates(&client, "tool_call_update");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn the_todo_tool_is_offered_and_its_list_is_reported_as_a_plan() {
+    let todos = json!({"todos": [
+        {"content": "Write it", "activeForm": "Writing it", "status": "in_progress"},
+        {"content": "Test it", "activeForm": "Testing it", "status": "pending"}
+    ]});
+    let model = fake_model(vec![
+        tool_reply("todo_write", &todos.to_string(), 1, 1),
+        text_reply("Planned.", 1, 1),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    let answer = client.prompt("plan").await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let request = model.requests.lock().unwrap()[0].to_string();
+    assert!(request.contains("\"name\":\"todo_write\""));
+    let plans = updates(&client, "plan");
+    assert_eq!(plans.len(), 1);
+    let entries = plans[0]["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["content"], "Write it");
+    assert_eq!(entries[0]["status"], "in_progress");
+    assert_eq!(entries[1]["status"], "pending");
+    assert!(
+        updates(&client, "tool_call_update")[0]
+            .to_string()
+            .contains("todos remaining")
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_during_an_mcp_call_ends_the_turn_promptly() {
+    let model = fake_model(vec![tool_reply("echo", "{\"text\":\"x\"}", 1, 1)]).await;
+    let mut client = Client::start(settings(&model));
+    client.open(true).await;
+    client.mcp.hold_calls = true;
+    let started = std::time::Instant::now();
+    let cancelled = client
+        .prompt_and_cancel("echo x", Duration::from_millis(1500))
+        .await;
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(25));
 }

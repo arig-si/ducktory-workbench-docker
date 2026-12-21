@@ -111,14 +111,18 @@ pub async fn install(
         let tool_name = name.clone();
         let tool = FunctionTool::builder(name, spec["description"].as_str().unwrap_or(""))
             .input_schema(spec["inputSchema"].clone())
-            .callback(move |args, _| {
+            .callback(move |args, context| {
+                let cancel = context.cancel_signal().clone();
                 let cx = cx.clone();
                 let server = server.clone();
                 let params = json!({"name": tool_name, "arguments": args});
                 async move {
-                    let response = request(&cx, &server, "tools/call", params)
-                        .await
-                        .map_err(ToolError::msg)?;
+                    let response = tokio::select! {
+                        response = request(&cx, &server, "tools/call", params) => {
+                            response.map_err(ToolError::msg)?
+                        }
+                        _ = cancel.cancelled() => return Err(ToolError::msg("cancelled")),
+                    };
                     let content = response["content"]
                         .as_array()
                         .ok_or_else(|| ToolError::msg("missing tool output"))?;

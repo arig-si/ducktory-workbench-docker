@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use strands::{ToolError, tools};
+use strands::{CancelSignal, ToolContext, ToolError, tools};
 
 use crate::container::{Output, Runner};
 
@@ -10,7 +10,7 @@ const MAX_SECONDS: u64 = 3600;
 const READ_SECONDS: u64 = 120;
 const DEFAULT_LENGTH: u64 = 128 * 1024;
 const MAX_LENGTH: u64 = 512 * 1024;
-pub const RESERVED: [&str; 4] = ["shell", "read", "write", "retrieve_context"];
+pub const RESERVED: [&str; 5] = ["shell", "read", "write", "retrieve_context", "todo_write"];
 
 pub struct Workbench {
     pub container: Arc<dyn Runner>,
@@ -46,31 +46,35 @@ fn describe(output: &Output, seconds: u64) -> String {
 impl Workbench {
     async fn run(
         &self,
+        cancel: &CancelSignal,
         command: &[&str],
         stdin: Option<Vec<u8>>,
         seconds: u64,
     ) -> Result<Output, ToolError> {
         let command = command.iter().map(|s| s.to_string()).collect();
-        self.container
-            .run(command, stdin, Duration::from_secs(seconds))
-            .await
-            .map_err(ToolError::msg)
+        let running = self
+            .container
+            .run(command, stdin, Duration::from_secs(seconds));
+        tokio::select! {
+            output = running => output.map_err(ToolError::msg),
+            _ = cancel.cancelled() => Err(ToolError::msg("cancelled; the command was killed")),
+        }
     }
 }
 
-#[tools]
 impl Workbench {
-    /// Run a shell command with sh -c in /workspace of the Workbench. Returns what it wrote and its exit code. The answer returns when the command itself ends, even if it left a process in the background. A command that runs longer than timeout_seconds (default 600, at most 3600) is killed.
-    #[tool]
-    pub async fn shell(
+    async fn shell_in(
         &self,
+        cancel: &CancelSignal,
         command: String,
         timeout_seconds: Option<u64>,
     ) -> Result<String, ToolError> {
         let seconds = timeout_seconds
             .unwrap_or(DEFAULT_SECONDS)
             .clamp(1, MAX_SECONDS);
-        let output = self.run(&["sh", "-c", &command], None, seconds).await?;
+        let output = self
+            .run(cancel, &["sh", "-c", &command], None, seconds)
+            .await?;
         let described = describe(&output, seconds);
         Ok(if described.is_empty() {
             "(no output)".to_string()
@@ -79,10 +83,9 @@ impl Workbench {
         })
     }
 
-    /// Read a file of the Workbench as UTF-8 text, from byte offset (default 0) for at most length bytes (default 131072, at most 524288). A relative path starts in /workspace. When the file has more, the answer says so and where to continue.
-    #[tool]
-    pub async fn read(
+    async fn read_in(
         &self,
+        cancel: &CancelSignal,
         path: String,
         offset: Option<u64>,
         length: Option<u64>,
@@ -92,6 +95,7 @@ impl Workbench {
         let script = "size=$(wc -c < \"$1\") || exit 1; echo \"$size\"; tail -c +$(( $2 + 1 )) -- \"$1\" | head -c \"$3\"";
         let output = self
             .run(
+                cancel,
                 &[
                     "sh",
                     "-c",
@@ -128,12 +132,16 @@ impl Workbench {
         Ok(content)
     }
 
-    /// Write a file of the Workbench from UTF-8 text, replacing it and making missing directories. A relative path starts in /workspace.
-    #[tool]
-    pub async fn write(&self, path: String, content: String) -> Result<String, ToolError> {
+    async fn write_in(
+        &self,
+        cancel: &CancelSignal,
+        path: String,
+        content: String,
+    ) -> Result<String, ToolError> {
         let script = "mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\"";
         let output = self
             .run(
+                cancel,
                 &["sh", "-c", script, "sh", &path],
                 Some(content.clone().into_bytes()),
                 READ_SECONDS,
@@ -149,11 +157,51 @@ impl Workbench {
     }
 }
 
+#[tools]
+impl Workbench {
+    /// Run a shell command with sh -c in /workspace of the Workbench. Returns what it wrote and its exit code. The answer returns when the command itself ends, even if it left a process in the background. A command that runs longer than timeout_seconds (default 600, at most 3600) is killed.
+    #[tool]
+    pub async fn shell(
+        &self,
+        #[tool(context)] ctx: &ToolContext,
+        command: String,
+        timeout_seconds: Option<u64>,
+    ) -> Result<String, ToolError> {
+        self.shell_in(ctx.cancel_signal(), command, timeout_seconds)
+            .await
+    }
+
+    /// Read a file of the Workbench as UTF-8 text, from byte offset (default 0) for at most length bytes (default 131072, at most 524288). A relative path starts in /workspace. When the file has more, the answer says so and where to continue.
+    #[tool]
+    pub async fn read(
+        &self,
+        #[tool(context)] ctx: &ToolContext,
+        path: String,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) -> Result<String, ToolError> {
+        self.read_in(ctx.cancel_signal(), path, offset, length)
+            .await
+    }
+
+    /// Write a file of the Workbench from UTF-8 text, replacing it and making missing directories. A relative path starts in /workspace.
+    #[tool]
+    pub async fn write(
+        &self,
+        #[tool(context)] ctx: &ToolContext,
+        path: String,
+        content: String,
+    ) -> Result<String, ToolError> {
+        self.write_in(ctx.cancel_signal(), path, content).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex;
+    use strands::CancelHandle;
 
     type Call = (Vec<String>, Option<Vec<u8>>, Duration);
 
@@ -201,7 +249,10 @@ mod tests {
     #[tokio::test]
     async fn a_command_runs_with_sh_and_reports_output_and_failure() {
         let (bench, fake) = bench(done("out\n", "warn\n", 2));
-        let answer = bench.shell("ls".into(), Some(99_999)).await.unwrap();
+        let answer = bench
+            .shell_in(&CancelHandle::new().signal(), "ls".into(), Some(99_999))
+            .await
+            .unwrap();
         assert_eq!(answer, "out\n\nstderr:\nwarn\n\nexit code 2");
         {
             let calls = fake.calls.lock().unwrap();
@@ -210,7 +261,10 @@ mod tests {
         }
         *fake.answer.lock().unwrap() = done("", "", 0);
         assert_eq!(
-            bench.shell("true".into(), None).await.unwrap(),
+            bench
+                .shell_in(&CancelHandle::new().signal(), "true".into(), None)
+                .await
+                .unwrap(),
             "(no output)"
         );
         assert_eq!(
@@ -226,7 +280,10 @@ mod tests {
             timed_out: true,
             ..Default::default()
         });
-        let answer = bench.shell("sleep 99".into(), Some(5)).await.unwrap();
+        let answer = bench
+            .shell_in(&CancelHandle::new().signal(), "sleep 99".into(), Some(5))
+            .await
+            .unwrap();
         assert!(answer.contains("still running after 5 seconds and was killed"));
         assert!(answer.contains("partial"));
         assert!(!answer.contains("exit code"));
@@ -236,7 +293,12 @@ mod tests {
     async fn a_file_is_read_in_a_window_and_the_answer_says_where_to_continue() {
         let (bench, fake) = bench(done("1000\nhello", "", 0));
         let answer = bench
-            .read("a/b.txt".into(), Some(10), Some(5))
+            .read_in(
+                &CancelHandle::new().signal(),
+                "a/b.txt".into(),
+                Some(10),
+                Some(5),
+            )
             .await
             .unwrap();
         assert!(answer.starts_with("hello\n[showing bytes 10 to 15 of 1000"));
@@ -246,9 +308,18 @@ mod tests {
             assert_eq!(calls[0].0[3..], ["sh", "a/b.txt", "10", "5"]);
         }
         *fake.answer.lock().unwrap() = done("5\nhello", "", 0);
-        assert_eq!(bench.read("f".into(), None, None).await.unwrap(), "hello");
+        assert_eq!(
+            bench
+                .read_in(&CancelHandle::new().signal(), "f".into(), None, None)
+                .await
+                .unwrap(),
+            "hello"
+        );
         *fake.answer.lock().unwrap() = done("", "wc: nope: No such file or directory\n", 1);
-        let error = bench.read("nope".into(), None, None).await.unwrap_err();
+        let error = bench
+            .read_in(&CancelHandle::new().signal(), "nope".into(), None, None)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("No such file"));
     }
 
@@ -257,7 +328,11 @@ mod tests {
         let (bench, fake) = bench(done("", "", 0));
         let content = "it's \"quoted\" $(not run)\n".repeat(10_000);
         let answer = bench
-            .write("dir/f.txt".into(), content.clone())
+            .write_in(
+                &CancelHandle::new().signal(),
+                "dir/f.txt".into(),
+                content.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -278,8 +353,44 @@ mod tests {
             write_error: Some("Broken pipe".into()),
             ..Default::default()
         });
-        let error = bench.write("/ro/f".into(), "x".into()).await.unwrap_err();
+        let error = bench
+            .write_in(&CancelHandle::new().signal(), "/ro/f".into(), "x".into())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("Read-only"));
         assert!(!error.to_string().contains("Broken pipe"));
+    }
+
+    struct Hangs;
+
+    #[async_trait]
+    impl Runner for Hangs {
+        async fn run(
+            &self,
+            _: Vec<String>,
+            _: Option<Vec<u8>>,
+            _: Duration,
+        ) -> Result<Output, String> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_command_ends_at_once() {
+        let bench = Workbench {
+            container: Arc::new(Hangs),
+        };
+        let handle = CancelHandle::new();
+        let signal = handle.signal();
+        let running =
+            tokio::spawn(async move { bench.shell_in(&signal, "sleep 99".into(), None).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.cancel(strands::CancelOptions::default());
+        let error = tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .expect("the tool ends")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
     }
 }
