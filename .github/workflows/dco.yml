@@ -1,0 +1,49 @@
+name: DCO
+
+# Every commit of a pull request is signed off by its author. Merge commits
+# (such as main merged into the branch) are skipped. Pull requests are
+# squash-merged, and GitHub carries the commits' Signed-off-by lines into the
+# commit on main. See CONTRIBUTING.md.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dco-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  dco:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Check every commit is signed off by its author
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          trim() { sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          bad=0
+          for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            subject=$(git log -1 --format=%s "$c")
+            author=$(git log -1 --format='%an <%ae>' "$c")
+            lines=$(git log -1 --format=%B "$c" | trim | grep -E '^Signed-off-by: .+ <[^>]+>$' || true)
+            if [ -z "$lines" ]; then
+              echo "::error::Commit ${c:0:7} has no Signed-off-by line: $subject"
+              bad=1
+            elif ! printf '%s\n' "$lines" | grep -qixF "Signed-off-by: $author"; then
+              echo "::error::Commit ${c:0:7} is not signed off by its author ($author): $subject"
+              bad=1
+            fi
+          done
+          if [ "$bad" = 1 ]; then
+            echo "Sign off with 'git commit -s'. To fix the last commit, run 'git commit --amend -s'; see CONTRIBUTING.md." >&2
+            exit 1
+          fi
+          echo "All commits are signed off by their authors."

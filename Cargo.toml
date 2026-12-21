@@ -1,0 +1,9 @@
+[package]
+name = "ducktory-workbench-docker"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/arig-si/ducktory-workbench-docker"
+description = "A Ducktory Workbench Provider that supplies Workbenches as Docker containers."
+
+[dependencies]
