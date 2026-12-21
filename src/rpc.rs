@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
+pub const INTERNAL_ERROR: i64 = -32603;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const UNKNOWN_OFFER: i64 = -32001;
 pub const NO_CAPACITY: i64 = -32002;
@@ -18,7 +19,24 @@ pub struct RpcError {
     pub data: Option<String>,
 }
 
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)?;
+        match &self.data {
+            Some(data) => write!(f, ": {data}"),
+            None => Ok(()),
+        }
+    }
+}
+
 impl RpcError {
+    pub fn internal(data: impl Into<String>) -> Self {
+        RpcError {
+            data: Some(data.into()),
+            ..RpcError::new(INTERNAL_ERROR)
+        }
+    }
+
     pub fn new(code: i64) -> Self {
         let message = match code {
             PARSE_ERROR => "Parse error",
@@ -117,6 +135,10 @@ fn invalid(code: i64, id: Value) -> Incoming {
 
 pub fn request(id: i64, method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+
+pub fn notification(method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string()
 }
 
 pub fn result(id: &Value, result: Value) -> String {

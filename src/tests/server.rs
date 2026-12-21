@@ -116,12 +116,16 @@ impl Conn {
     }
 
     pub async fn initialize(&mut self) -> Value {
+        self.initialize_as("wprv_01h455vb4pex5vsknk084sn02q").await
+    }
+
+    pub async fn initialize_as(&mut self, provider_id: &str) -> Value {
         let request = self.recv_json().await;
         assert_eq!(request["method"], "initialize");
         assert_eq!(request["params"], json!({"protocolVersion": 1}));
         self.send_json(json!({"jsonrpc": "2.0", "id": request["id"], "result": {
             "protocolVersion": 1,
-            "workbenchProvider": {"id": "wprv_01h455vb4pex5vsknk084sn02q", "name": "home"}
+            "workbenchProvider": {"id": provider_id, "name": "home"}
         }}))
         .await;
         request

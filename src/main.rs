@@ -1,4 +1,5 @@
 mod config;
+mod docker;
 mod provider;
 mod rpc;
 mod socket;
@@ -30,7 +31,14 @@ async fn main() {
         }
     };
     tracing::info!(matara_url = %config.matara_url, "ducktory-workbench-docker starting");
-    let provider = provider::Provider::new(&config);
+    let engine = match docker::Engine::connect() {
+        Ok(engine) => engine,
+        Err(e) => {
+            eprintln!("cannot reach Docker: {e}");
+            std::process::exit(2);
+        }
+    };
+    let provider = provider::Provider::new(&config, std::sync::Arc::new(engine));
     let run = socket::run(
         provider,
         config.matara_url,
