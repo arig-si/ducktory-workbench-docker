@@ -1,16 +1,19 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::docker::Process;
+use crate::docker::{Exit, Process};
 use crate::provider::Out;
-use crate::rpc::{self, INVALID_PARAMS, MESSAGES_GONE, RpcError};
+use crate::rpc::{self, INVALID_PARAMS, MESSAGES_GONE, RpcError, UNKNOWN_AGENT};
 
-const MAX_LINE: usize = 7_000_000;
+pub const MAX_FRAME: usize = 8_000_000;
+
+pub type Lost = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -41,8 +44,8 @@ impl LineSplitter {
             if !self.skipping {
                 self.buffer
                     .extend_from_slice(part.strip_suffix(b"\n").unwrap_or(part));
-                if self.buffer.len() > MAX_LINE {
-                    tracing::warn!("dropping an agent line that is too long");
+                if self.buffer.len() > MAX_FRAME {
+                    tracing::error!("dropping an agent line that is too long");
                     self.buffer.clear();
                     self.skipping = true;
                 }
@@ -72,6 +75,12 @@ impl LineSplitter {
     }
 }
 
+pub enum Delivery {
+    Delivered,
+    Ignored,
+    OutOfOrder,
+}
+
 struct State {
     sent: u64,
     kept: VecDeque<(u64, String)>,
@@ -87,10 +96,19 @@ pub struct Agent {
     limits: Limits,
     state: Mutex<State>,
     stdin: UnboundedSender<String>,
+    lost: Lost,
+    lost_once: AtomicBool,
+}
+
+fn client_message(workbench_id: &str, seq: u64, message: &str) -> String {
+    rpc::notification(
+        "client/message",
+        json!({"workbenchId": workbench_id, "seq": seq, "message": message}),
+    )
 }
 
 impl Agent {
-    pub fn start(workbench_id: String, process: Process, limits: Limits) -> Arc<Agent> {
+    pub fn start(workbench_id: String, process: Process, limits: Limits, lost: Lost) -> Arc<Agent> {
         let (stdin, mut lines) = unbounded_channel::<String>();
         let agent = Arc::new(Agent {
             workbench_id,
@@ -105,6 +123,8 @@ impl Agent {
                 closed: false,
             }),
             stdin,
+            lost,
+            lost_once: AtomicBool::new(false),
         });
 
         let Process {
@@ -112,11 +132,16 @@ impl Agent {
             stdout,
             exit,
         } = process;
+        let weak: Weak<Agent> = Arc::downgrade(&agent);
         tokio::spawn(async move {
             while let Some(line) = lines.recv().await {
                 let mut bytes = line.into_bytes();
                 bytes.push(b'\n');
                 if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                    tracing::warn!("writing to the agent failed");
+                    if let Some(agent) = weak.upgrade() {
+                        agent.lose();
+                    }
                     break;
                 }
             }
@@ -125,16 +150,33 @@ impl Agent {
         tokio::spawn(async move {
             let mut stdout = stdout;
             let mut splitter = LineSplitter::default();
+            let mut broken = false;
             while let Some(chunk) = stdout.next().await {
-                for line in splitter.push(&chunk) {
-                    reader.push(line);
+                match chunk {
+                    Ok(chunk) => {
+                        for line in splitter.push(&chunk) {
+                            reader.push(line);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reading from the agent failed");
+                        broken = true;
+                        break;
+                    }
                 }
             }
-            if let Some(line) = splitter.finish() {
-                reader.push(line);
+            if !broken {
+                if let Some(line) = splitter.finish() {
+                    reader.push(line);
+                }
+                match exit.await {
+                    Exit::Gone(code) => reader.finish(code),
+                    Exit::Running => broken = true,
+                }
             }
-            let code = exit.await;
-            reader.finish(code);
+            if broken {
+                reader.lose();
+            }
         });
         agent
     }
@@ -144,17 +186,18 @@ impl Agent {
         if state.closed {
             return;
         }
-        state.sent += 1;
-        let seq = state.sent;
+        let seq = state.sent + 1;
+        let frame = client_message(&self.workbench_id, seq, &line);
+        if frame.len() > MAX_FRAME {
+            tracing::error!(workbench = %self.workbench_id, bytes = frame.len(), "dropping an agent message that does not fit in one frame");
+            return;
+        }
+        state.sent = seq;
         state.kept_bytes += line.len();
-        if let Some(out) = &state.attached {
-            let params = json!({"workbenchId": self.workbench_id, "seq": seq, "message": line});
-            if out
-                .send(rpc::notification("client/message", params))
-                .is_err()
-            {
-                state.attached = None;
-            }
+        if let Some(out) = &state.attached
+            && out.send(frame).is_err()
+        {
+            state.attached = None;
         }
         state.kept.push_back((seq, line));
         while state.kept.len() > self.limits.messages || state.kept_bytes > self.limits.bytes {
@@ -176,6 +219,25 @@ impl Agent {
         }
     }
 
+    fn lose(&self) {
+        if self.state.lock().unwrap().closed || self.lost_once.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        (self.lost)();
+    }
+
+    pub fn gone(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        if let Some(out) = &state.attached {
+            let _ = out.send(self.exited(None));
+        }
+        state.closed = true;
+        state.attached = None;
+    }
+
     fn exited(&self, code: Option<i64>) -> String {
         let mut params = json!({"workbenchId": self.workbench_id});
         if let Some(code) = code {
@@ -184,8 +246,16 @@ impl Agent {
         rpc::notification("agent/exited", params)
     }
 
-    pub fn prepare_attach(&self, last_received: u64) -> Result<u64, RpcError> {
+    pub fn attach(
+        &self,
+        request_id: &Value,
+        out: &Out,
+        last_received: u64,
+    ) -> Result<(), RpcError> {
         let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err(RpcError::new(UNKNOWN_AGENT));
+        }
         if last_received > state.sent {
             return Err(RpcError::new(INVALID_PARAMS));
         }
@@ -200,45 +270,46 @@ impl Agent {
             let (_, line) = state.kept.pop_front().unwrap_or_default();
             state.kept_bytes -= line.len();
         }
-        Ok(state.received)
-    }
-
-    pub fn attach(&self, out: Out) {
-        let mut state = self.state.lock().unwrap();
-        if state.closed || out.is_closed() {
-            return;
+        if out.is_closed() {
+            return Ok(());
         }
+        let _ = out.send(rpc::result(
+            request_id,
+            json!({"lastReceived": state.received}),
+        ));
         for (seq, line) in &state.kept {
-            let params = json!({"workbenchId": self.workbench_id, "seq": seq, "message": line});
-            let _ = out.send(rpc::notification("client/message", params));
+            let _ = out.send(client_message(&self.workbench_id, *seq, line));
         }
         if let Some(code) = state.exit {
             let _ = out.send(self.exited(code));
         }
-        state.attached = Some(out);
+        state.attached = Some(out.clone());
+        Ok(())
     }
 
     pub fn detach(&self) {
         self.state.lock().unwrap().attached = None;
     }
 
-    pub fn deliver(&self, params: &Value) {
+    pub fn deliver(&self, params: &Value) -> Delivery {
         let (Some(seq), Some(message)) = (
             params.get("seq").and_then(Value::as_u64),
             params.get("message").and_then(Value::as_str),
         ) else {
-            return;
+            return Delivery::Ignored;
         };
         let mut state = self.state.lock().unwrap();
         if state.closed || state.attached.is_none() || state.exit.is_some() {
-            return;
+            return Delivery::Ignored;
         }
         if seq != state.received + 1 {
-            tracing::warn!(workbench = %self.workbench_id, seq, expected = state.received + 1, "ignoring an out-of-order agent message");
-            return;
+            tracing::warn!(workbench = %self.workbench_id, seq, expected = state.received + 1, "an agent message is out of order");
+            return Delivery::OutOfOrder;
         }
         state.received = seq;
-        let _ = self.stdin.send(message.to_string());
+        let line = message.replace(['\r', '\n'], " ");
+        let _ = self.stdin.send(line);
+        Delivery::Delivered
     }
 
     pub fn close(&self) {
@@ -264,7 +335,7 @@ mod tests {
     #[test]
     fn a_line_that_is_too_long_is_dropped_whole() {
         let mut s = LineSplitter::default();
-        let big = vec![b'x'; MAX_LINE + 1];
+        let big = vec![b'x'; MAX_FRAME + 1];
         assert!(s.push(&big).is_empty());
         assert!(s.push(b"more\nnext\n").len() == 1);
     }

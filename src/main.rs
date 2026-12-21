@@ -13,13 +13,22 @@ use tracing_subscriber::EnvFilter;
 
 const DEFAULT_CONFIG: &str = "/etc/matara/workbench-provider.yaml";
 
+pub(crate) fn log_filter(spec: Option<&str>) -> EnvFilter {
+    let filter = spec
+        .and_then(|spec| EnvFilter::try_new(spec).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    ["tungstenite", "tokio_tungstenite"]
+        .iter()
+        .fold(filter, |filter, target| {
+            filter.add_directive(format!("{target}=info").parse().expect("a directive"))
+        })
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
         .json()
-        .with_env_filter(
-            EnvFilter::try_from_env("DUCKTORY_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter(std::env::var("DUCKTORY_LOG").ok().as_deref()))
         .init();
     let path = std::env::args_os()
         .nth(1)
@@ -42,9 +51,12 @@ async fn main() {
     let provider = provider::Provider::new(&config, std::sync::Arc::new(engine));
     let run = socket::run(
         provider,
-        config.matara_url,
-        config.token_file,
-        socket::Timing::default(),
+        socket::Settings {
+            url: config.matara_url,
+            token_file: config.token_file,
+            timing: socket::Timing::default(),
+            tls: None,
+        },
     );
     tokio::select! {
         result = run => {

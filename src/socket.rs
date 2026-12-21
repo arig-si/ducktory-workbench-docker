@@ -3,18 +3,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
-use tokio::time::{Instant, MissedTickBehavior, interval};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::config::read_token;
 use crate::provider::Provider;
-use crate::rpc::{self, Incoming};
+use crate::rpc::{self, INVALID_REQUEST, Incoming, RpcError};
 
 const INITIALIZE_ID: i64 = 1;
 
@@ -22,8 +21,12 @@ const INITIALIZE_ID: i64 = 1;
 pub struct Timing {
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    pub stable_after: Duration,
+    pub connect_within: Duration,
     pub ping_every: Duration,
+    pub silence_limit: Duration,
     pub initialize_within: Duration,
+    pub refusal_grace: Duration,
     pub replaced_wait: Duration,
 }
 
@@ -32,8 +35,12 @@ impl Default for Timing {
         Timing {
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
+            stable_after: Duration::from_secs(60),
+            connect_within: Duration::from_secs(15),
             ping_every: Duration::from_secs(30),
+            silence_limit: Duration::from_secs(90),
             initialize_within: Duration::from_secs(10),
+            refusal_grace: Duration::from_secs(2),
             replaced_wait: Duration::from_secs(300),
         }
     }
@@ -51,7 +58,6 @@ pub enum Ended {
 
 #[derive(Debug, PartialEq)]
 pub enum Next {
-    Immediately,
     Backoff,
     After(Duration),
     Stop(String),
@@ -61,7 +67,7 @@ pub fn next_step(ended: &Ended, timing: &Timing) -> Next {
     match ended {
         Ended::Closed {
             code: Some(4000), ..
-        } => Next::Immediately,
+        } => Next::After(timing.backoff_base),
         Ended::Closed {
             code: Some(4002), ..
         } => Next::After(timing.replaced_wait),
@@ -107,16 +113,22 @@ impl Backoff {
     }
 }
 
-pub async fn run(
-    provider: Arc<Provider>,
-    url: String,
-    token_file: PathBuf,
-    timing: Timing,
-) -> Result<(), String> {
-    let mut backoff = Backoff::new(&timing);
+pub struct Settings {
+    pub url: String,
+    pub token_file: PathBuf,
+    pub timing: Timing,
+    pub tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+pub async fn run(provider: Arc<Provider>, settings: Settings) -> Result<(), String> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let timing = &settings.timing;
+    let mut backoff = Backoff::new(timing);
     loop {
-        let ended = match read_token(&token_file) {
-            Ok(token) => session(&provider, &url, &token, &timing).await,
+        let started = Instant::now();
+        let ended = match read_token(&settings.token_file) {
+            Ok(token) => session(&provider, &settings, &token).await,
             Err(e) => Ended::Failed(e),
         };
         if matches!(
@@ -125,7 +137,8 @@ pub async fn run(
                 initialized: true,
                 ..
             }
-        ) {
+        ) && started.elapsed() >= timing.stable_after
+        {
             backoff.reset();
         }
         match ended {
@@ -137,12 +150,8 @@ pub async fn run(
             }
             ref other => tracing::warn!(?other, "the connection ended"),
         }
-        let wait = match next_step(&ended, &timing) {
+        let wait = match next_step(&ended, timing) {
             Next::Stop(reason) => return Err(reason),
-            Next::Immediately => {
-                backoff.reset();
-                Duration::ZERO
-            }
             Next::Backoff => backoff.wait(),
             Next::After(wait) => wait,
         };
@@ -150,8 +159,8 @@ pub async fn run(
     }
 }
 
-async fn session(provider: &Arc<Provider>, url: &str, token: &str, timing: &Timing) -> Ended {
-    let mut request = match url.into_client_request() {
+async fn session(provider: &Arc<Provider>, settings: &Settings, token: &str) -> Ended {
+    let mut request = match settings.url.as_str().into_client_request() {
         Ok(r) => r,
         Err(e) => return Ended::Failed(format!("bad matara_url: {e}")),
     };
@@ -162,81 +171,105 @@ async fn session(provider: &Arc<Provider>, url: &str, token: &str, timing: &Timi
         }
         Err(_) => return Ended::Failed("the token is not a valid header value".into()),
     }
-    let mut ws = match connect_async(request).await {
-        Ok((ws, _)) => ws,
-        Err(WsError::Http(response)) => return Ended::Rejected(response.status().as_u16()),
-        Err(e) => return Ended::Failed(e.to_string()),
+    let connector = settings.tls.clone().map(Connector::Rustls);
+    let connecting = connect_async_tls_with_config(request, None, false, connector);
+    let ws = match timeout(settings.timing.connect_within, connecting).await {
+        Err(_) => return Ended::Failed("connecting took too long".into()),
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(WsError::Http(response))) => return Ended::Rejected(response.status().as_u16()),
+        Ok(Err(e)) => return Ended::Failed(e.to_string()),
     };
+    let ended = talk(ws, provider, &settings.timing).await;
+    provider.disconnected();
+    ended
+}
+
+fn closed(initialized: bool) -> Ended {
+    Ended::Closed {
+        code: None,
+        initialized,
+    }
+}
+
+async fn talk<S>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    provider: &Arc<Provider>,
+    timing: &Timing,
+) -> Ended
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sink, mut stream) = ws.split();
+    let (out, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (control, mut controls) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let init = rpc::request(
         INITIALIZE_ID,
         "initialize",
         serde_json::json!({"protocolVersion": 1}),
     );
-    if let Err(e) = ws.send(Message::text(init)).await {
-        return Ended::Failed(e.to_string());
-    }
+    let _ = control.send(Message::text(init));
 
-    let ended = talk(&mut ws, provider, timing).await;
-    provider.disconnected();
-    ended
-}
+    let ping_every = timing.ping_every;
+    let send_within = timing.silence_limit;
+    let mut writer = tokio::spawn(async move {
+        let mut ping = interval(ping_every);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping.tick().await;
+        loop {
+            let message = tokio::select! {
+                Some(message) = controls.recv() => message,
+                Some(text) = outgoing.recv() => Message::text(text),
+                _ = ping.tick() => Message::Ping(Default::default()),
+                else => return,
+            };
+            match timeout(send_within, sink.send(message)).await {
+                Ok(Ok(())) => {}
+                _ => return,
+            }
+        }
+    });
 
-async fn talk(
-    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
-    provider: &Arc<Provider>,
-    timing: &Timing,
-) -> Ended {
-    let deadline = Instant::now() + timing.initialize_within;
     let mut initialized = false;
-    let (out, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mut ping = interval(timing.ping_every);
-    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    ping.tick().await;
-
-    loop {
+    let mut refused = false;
+    let mut deadline = Instant::now() + timing.initialize_within;
+    let mut last_inbound = Instant::now();
+    let ended = loop {
         let message = tokio::select! {
-            _ = tokio::time::sleep_until(deadline), if !initialized => {
-                tracing::warn!("the server did not answer initialize in time");
-                return Ended::Closed { code: None, initialized };
+            _ = sleep_until(deadline), if !initialized => {
+                tracing::warn!("the server did not complete initialize in time");
+                break closed(initialized);
             }
-            Some(text) = outgoing.recv() => {
-                if let Err(e) = ws.send(Message::text(text)).await {
-                    tracing::warn!(error = %e, "sending failed");
-                    return Ended::Closed { code: None, initialized };
-                }
-                continue;
+            _ = sleep_until(last_inbound + timing.silence_limit) => {
+                tracing::warn!("nothing came from the server for too long");
+                break closed(initialized);
             }
-            _ = ping.tick() => {
-                if let Err(e) = ws.send(Message::Ping(Default::default())).await {
-                    tracing::warn!(error = %e, "sending a ping failed");
-                    return Ended::Closed { code: None, initialized };
-                }
-                continue;
+            _ = &mut writer => {
+                tracing::warn!("sending to the server failed");
+                break closed(initialized);
             }
-            message = ws.next() => message,
+            message = stream.next() => message,
         };
+        last_inbound = Instant::now();
         let text = match message {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Close(frame))) => {
-                return Ended::Closed {
+                break Ended::Closed {
                     code: frame.map(|f| u16::from(f.code)),
                     initialized,
                 };
             }
+            Some(Ok(Message::Ping(payload))) => {
+                let _ = control.send(Message::Pong(payload));
+                continue;
+            }
             Some(Ok(_)) => continue,
-            Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) | None => {
-                return Ended::Closed {
-                    code: None,
-                    initialized,
-                };
-            }
             Some(Err(e)) => {
-                tracing::warn!(error = %e, "the connection failed");
-                return Ended::Closed {
-                    code: None,
-                    initialized,
-                };
+                if !matches!(e, WsError::ConnectionClosed | WsError::AlreadyClosed) {
+                    tracing::warn!(error = %e, "the connection failed");
+                }
+                break closed(initialized);
             }
+            None => break closed(initialized),
         };
         match rpc::parse(&text) {
             Incoming::Request(request) if initialized => {
@@ -244,36 +277,60 @@ async fn talk(
                 let out = out.clone();
                 tokio::spawn(async move {
                     let reply = provider.handle(&request, &out).await;
-                    let _ = out.send(match reply.result {
-                        Ok(result) => rpc::result(&request.id, result),
-                        Err(e) => rpc::error(&request.id, &e),
-                    });
+                    if !reply.sent {
+                        let _ = out.send(match reply.result {
+                            Ok(result) => rpc::result(&request.id, result),
+                            Err(e) => rpc::error(&request.id, &e),
+                        });
+                    }
                     if let Some(after) = reply.after {
                         tokio::spawn(after);
                     }
                 });
             }
+            Incoming::Request(request) => {
+                let error = RpcError::new(INVALID_REQUEST).with_data("not initialized");
+                let _ = out.send(rpc::error(&request.id, &error));
+            }
             Incoming::Notification { method, params } if initialized => {
-                provider.notification(&method, &params);
+                if !provider.notification(&method, &params) {
+                    tracing::warn!("closing the connection so that the next attach starts over");
+                    break closed(initialized);
+                }
             }
             Incoming::Invalid { id, error } => {
                 let _ = out.send(rpc::error(&id, &error));
             }
-            Incoming::Reply { id, result } if id == INITIALIZE_ID && !initialized => match result {
-                Ok(result) => {
-                    let Some(id) = result["workbenchProvider"]["id"].as_str() else {
-                        tracing::error!("the initialize result has no workbenchProvider.id");
-                        return Ended::Closed {
-                            code: None,
-                            initialized,
-                        };
-                    };
-                    provider.connected(id, out.clone()).await;
-                    initialized = true;
+            Incoming::Reply { id, result } if id == INITIALIZE_ID && !initialized && !refused => {
+                match initialized_as(&result) {
+                    Ok(provider_id) => {
+                        provider.connected(&provider_id, out.clone()).await;
+                        initialized = true;
+                    }
+                    Err(reason) => {
+                        tracing::error!(%reason, "the server refused initialize");
+                        refused = true;
+                        deadline = Instant::now() + timing.refusal_grace;
+                    }
                 }
-                Err(error) => tracing::error!(%error, "the server refused initialize"),
-            },
+            }
             _ => {}
         }
+    };
+    writer.abort();
+    ended
+}
+
+fn initialized_as(result: &Result<serde_json::Value, serde_json::Value>) -> Result<String, String> {
+    let result = result.as_ref().map_err(|error| error.to_string())?;
+    if result["protocolVersion"] != 1 {
+        return Err(format!(
+            "the server speaks protocol {}",
+            result["protocolVersion"]
+        ));
     }
+    result["workbenchProvider"]["id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "the result has no workbenchProvider.id".into())
 }

@@ -11,3 +11,11 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 - `agent/start` runs the Harness's `command` inside the Workbench's container with the variables of its `env_file`. The agent's stdout lines become `client/message`, each `agent/message` becomes a line on its stdin, and `agent/exited` carries the exit code. `agent/attach` replays the messages a dropped connection missed, or answers "Messages gone" when the provider no longer keeps them. A Harness that is not configured gets "Unsupported Harness". (#4)
 - The README says what the provider is, how to configure and run it, and how it reacts to the server's closing codes. (#5)
 - The repository skeleton: a Rust crate and CI. (#1)
+
+### Fixed
+
+- The provider connects over `wss://`; it had no TLS crypto provider. (#6)
+- A connection that the server silently drops is noticed: connecting has a timeout, and 90 seconds without anything from the server end the connection. (#6)
+- A server that accepts the connection and closes it at once no longer gets a reconnect every second; the waiting starts over only after a connection stayed up for a minute, and a `4000` close waits at least one second. (#6)
+- The token no longer reaches the logs, however `DUCKTORY_LOG` is set. (#6)
+- A request before `initialize` is answered, a broken reply from the server is ignored, and an `initialize` error is handled when it arrives. (#6)

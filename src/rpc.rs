@@ -30,6 +30,11 @@ impl std::fmt::Display for RpcError {
 }
 
 impl RpcError {
+    pub fn with_data(mut self, data: impl Into<String>) -> Self {
+        self.data = Some(data.into());
+        self
+    }
+
     pub fn internal(data: impl Into<String>) -> Self {
         RpcError {
             data: Some(data.into()),
@@ -81,6 +86,7 @@ pub enum Incoming {
         id: Value,
         error: RpcError,
     },
+    Ignored,
 }
 
 fn valid_id(id: &Value) -> bool {
@@ -95,6 +101,11 @@ pub fn parse(text: &str) -> Incoming {
         return invalid(INVALID_REQUEST, Value::Null);
     };
     let id = object.remove("id");
+    let is_reply = !object.contains_key("method")
+        && (object.contains_key("result") || object.contains_key("error"));
+    if is_reply {
+        return reply(object, id);
+    }
     let readable_id = id.clone().filter(valid_id).unwrap_or(Value::Null);
     if object.get("jsonrpc") != Some(&json!("2.0")) {
         return invalid(INVALID_REQUEST, readable_id);
@@ -112,17 +123,31 @@ pub fn parse(text: &str) -> Incoming {
             }
         }
         Some(_) => invalid(INVALID_REQUEST, readable_id),
-        None => match (object.remove("result"), object.remove("error"), id) {
-            (Some(result), None, Some(id)) => Incoming::Reply {
-                id,
-                result: Ok(result),
-            },
-            (None, Some(error), Some(id)) => Incoming::Reply {
+        None => invalid(INVALID_REQUEST, readable_id),
+    }
+}
+
+fn reply(mut object: serde_json::Map<String, Value>, id: Option<Value>) -> Incoming {
+    let well_formed = object.get("jsonrpc") == Some(&json!("2.0"));
+    match (
+        well_formed,
+        object.remove("result"),
+        object.remove("error"),
+        id,
+    ) {
+        (true, Some(result), None, Some(id)) if valid_id(&id) => Incoming::Reply {
+            id,
+            result: Ok(result),
+        },
+        (true, None, Some(error), Some(id))
+            if valid_id(&id) && error.get("code").is_some_and(Value::is_i64) =>
+        {
+            Incoming::Reply {
                 id,
                 result: Err(error),
-            },
-            _ => invalid(INVALID_REQUEST, readable_id),
-        },
+            }
+        }
+        _ => Incoming::Ignored,
     }
 }
 
@@ -189,6 +214,19 @@ mod tests {
             code(r#"{"jsonrpc":"2.0","id":1,"method":"x","params":3}"#),
             INVALID_REQUEST
         );
+    }
+
+    #[test]
+    fn a_broken_reply_is_ignored() {
+        for text in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"x"}}"#,
+            r#"{"jsonrpc":"1.0","id":1,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"message":"x"}}"#,
+        ] {
+            assert_eq!(parse(text), Incoming::Ignored, "{text}");
+        }
     }
 
     #[test]

@@ -21,8 +21,12 @@ fn timing() -> Timing {
     Timing {
         backoff_base: Duration::from_millis(40),
         backoff_max: Duration::from_millis(320),
+        stable_after: Duration::from_millis(300),
+        connect_within: Duration::from_secs(2),
         ping_every: Duration::from_millis(50),
+        silence_limit: Duration::from_secs(5),
         initialize_within: Duration::from_secs(5),
+        refusal_grace: Duration::from_millis(300),
         replaced_wait: Duration::from_millis(400),
     }
 }
@@ -96,7 +100,30 @@ async fn launch_with(
     limits: Limits,
     command: &str,
 ) -> (Server, JoinHandle<Result<(), String>>, tempfile_dir::Dir) {
-    let server = Server::start().await;
+    launch_on(
+        Server::start().await,
+        None,
+        timing(),
+        name,
+        token,
+        docker,
+        limits,
+        command,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_on(
+    server: Server,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    timing: Timing,
+    name: &str,
+    token: &str,
+    docker: Arc<dyn Docker>,
+    limits: Limits,
+    command: &str,
+) -> (Server, JoinHandle<Result<(), String>>, tempfile_dir::Dir) {
     let dir = tempfile_dir::Dir::new(name);
     let token_file = dir.0.join("token");
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
@@ -113,9 +140,12 @@ async fn launch_with(
     let provider: Arc<Provider> = Provider::with_limits(&config, docker, limits);
     let task = tokio::spawn(socket::run(
         provider,
-        config.matara_url,
-        config.token_file,
-        timing(),
+        socket::Settings {
+            url: config.matara_url,
+            token_file: config.token_file,
+            timing,
+            tls,
+        },
     ));
     (server, task, dir)
 }
@@ -173,7 +203,22 @@ async fn it_connects_again_waiting_longer_after_each_failed_attempt() {
 }
 
 #[tokio::test]
-async fn a_connection_that_initialized_starts_the_waiting_over() {
+async fn a_connection_that_closes_at_once_does_not_start_the_waiting_over() {
+    let run = start("flapping", "t").await;
+    let mut times = Vec::new();
+    for _ in 0..4 {
+        let mut conn = run.server.accept().await;
+        conn.initialize().await;
+        times.push(Instant::now());
+        conn.close(1001).await;
+    }
+    let gaps: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps[1] >= Duration::from_millis(80), "{gaps:?}");
+    assert!(gaps[2] >= Duration::from_millis(160), "{gaps:?}");
+}
+
+#[tokio::test]
+async fn a_connection_that_stayed_up_starts_the_waiting_over() {
     let run = start("reset", "t").await;
     for _ in 0..3 {
         let conn = run.server.accept().await;
@@ -181,7 +226,7 @@ async fn a_connection_that_initialized_starts_the_waiting_over() {
     }
     let mut conn = run.server.accept().await;
     conn.initialize().await;
-    conn.call("offers/list", json!(null)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     conn.drop_hard().await;
     let before = Instant::now();
     run.server.accept().await;
@@ -193,14 +238,50 @@ async fn a_connection_that_initialized_starts_the_waiting_over() {
 }
 
 #[tokio::test]
-async fn it_reconnects_at_once_when_it_was_too_slow_to_initialize() {
+async fn it_reconnects_soon_but_not_at_once_when_it_was_too_slow_to_initialize() {
     let run = start("slow", "t").await;
     for _ in 0..3 {
         let conn = run.server.accept().await;
+        let closed = Instant::now();
         conn.close(4000).await;
+        run.server.accept().await.close(4000).await;
+        assert!(
+            closed.elapsed() >= Duration::from_millis(40),
+            "{:?}",
+            closed.elapsed()
+        );
     }
     let mut conn = run.server.accept().await;
     conn.initialize().await;
+}
+
+#[tokio::test]
+async fn it_connects_again_after_a_refused_token_a_server_restart_and_a_silent_close() {
+    let run = start("again", "t").await;
+    for code in [4003, 1002, 1012] {
+        let mut conn = run.server.accept().await;
+        conn.initialize().await;
+        conn.close(code).await;
+    }
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    assert!(!run.task.is_finished());
+}
+
+#[tokio::test]
+async fn it_stops_on_a_400_and_retries_after_a_500() {
+    let run = start("statuses", "t").await;
+    run.server
+        .reject_with(Some(StatusCode::INTERNAL_SERVER_ERROR));
+    run.server.accept_rejected().await;
+    run.server.accept_rejected().await;
+    run.server.reject_with(Some(StatusCode::BAD_REQUEST));
+    run.server.accept_rejected().await;
+    let result = tokio::time::timeout(Duration::from_secs(5), run.task)
+        .await
+        .expect("it should stop")
+        .unwrap();
+    assert!(result.unwrap_err().contains("400"));
 }
 
 #[tokio::test]
@@ -252,7 +333,10 @@ fn closing_codes_decide_the_next_step() {
     };
     assert_eq!(next_step(&closed(Some(1002)), &t), Next::Backoff);
     assert_eq!(next_step(&closed(None), &t), Next::Backoff);
-    assert_eq!(next_step(&closed(Some(4000)), &t), Next::Immediately);
+    assert_eq!(
+        next_step(&closed(Some(4000)), &t),
+        Next::After(t.backoff_base)
+    );
     assert_eq!(
         next_step(&closed(Some(4002)), &t),
         Next::After(t.replaced_wait)
@@ -407,9 +491,9 @@ async fn destroying_a_workbench_still_being_made_leaves_no_container() {
 async fn workbenches_are_found_again_in_docker_after_a_restart() {
     let docker = Arc::new(FakeDocker::default());
     let id = docker.preexisting("wprv_01h455vb4pex5vsknk084sn02q", "wb_old", "general", true);
-    docker.preexisting(
+    let stopped = docker.preexisting(
         "wprv_01h455vb4pex5vsknk084sn02q",
-        "wb_dead",
+        "wb_stopped",
         "general",
         false,
     );
@@ -423,9 +507,13 @@ async fn workbenches_are_found_again_in_docker_after_a_restart() {
     let old = list.iter().find(|w| w["workbenchId"] == "wb_old").unwrap();
     assert_eq!(old["state"], "ready");
     assert_eq!(old["reference"], format!("docker:{}", &id[..12]));
-    let dead = list.iter().find(|w| w["workbenchId"] == "wb_dead").unwrap();
-    assert_eq!(dead["state"], "failed");
-    for i in 0..3 {
+    let restarted = run.docker.restarts.lock().unwrap().clone();
+    assert!(
+        restarted.contains(&id) && restarted.contains(&stopped),
+        "{restarted:?}"
+    );
+    assert!(!restarted.iter().any(|c| c.contains("someone")));
+    for i in 0..2 {
         let answer = conn
             .call(
                 "workbench/create",
@@ -440,6 +528,79 @@ async fn workbenches_are_found_again_in_docker_after_a_restart() {
     assert_eq!(answer["error"]["code"], -32002);
 }
 
+#[tokio::test]
+async fn a_container_that_stops_is_failed_but_keeps_its_place_and_one_that_vanishes_leaves() {
+    let run = start("refresh", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let container = run
+        .docker
+        .containers
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    run.docker.set_running(&container, false);
+    let listed = conn.call("workbench/list", json!(null)).await;
+    assert_eq!(listed["result"]["workbenches"][0]["state"], "failed");
+    assert_eq!(
+        listed["result"]["workbenches"][0]["reference"],
+        format!("docker:{}", &container[..12])
+    );
+    for i in 0..3 {
+        conn.call(
+            "workbench/create",
+            create_params(&format!("wb_x{i}"), "general"),
+        )
+        .await;
+    }
+    let answer = conn
+        .call("workbench/create", create_params("wb_y", "general"))
+        .await;
+    assert_eq!(answer["error"]["code"], -32002);
+    run.docker.set_running(&container, true);
+    let listed = conn.call("workbench/list", json!(null)).await;
+    let first = listed["result"]["workbenches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workbenchId"] == "wb_1")
+        .unwrap()
+        .clone();
+    assert_eq!(first["state"], "ready");
+    run.docker.containers.lock().unwrap().remove(&container);
+    let listed = conn.call("workbench/list", json!(null)).await;
+    assert!(
+        listed["result"]["workbenches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["workbenchId"] != "wb_1")
+    );
+}
+
+#[tokio::test]
+async fn creating_destroying_and_creating_again_while_the_first_is_in_flight_leaks_nothing() {
+    let run = start("recreate", "t").await;
+    *run.docker.delay.lock().unwrap() = Duration::from_millis(200);
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    let w = changed(&mut conn).await;
+    assert_eq!(w["state"], "ready");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(run.docker.containers.lock().unwrap().len(), 1);
+    let listed = conn.call("workbench/list", json!(null)).await;
+    assert_eq!(listed["result"]["workbenches"], json!([w]));
+}
 #[tokio::test]
 async fn workbenches_outlive_a_dropped_connection() {
     let run = start("outlive", "t").await;
@@ -595,7 +756,7 @@ async fn messages_flow_both_ways_once_attached_and_the_exit_code_is_reported() {
 }
 
 #[tokio::test]
-async fn nothing_flows_before_attach_and_a_duplicate_message_is_ignored() {
+async fn nothing_flows_before_attach_and_an_out_of_order_message_closes_the_connection() {
     let run = start("no-flow", "t").await;
     let mut conn = run.server.accept().await;
     conn.initialize().await;
@@ -620,6 +781,7 @@ async fn nothing_flows_before_attach_and_a_duplicate_message_is_ignored() {
         json!({"workbenchId": "wb_1", "seq": 1, "message": "a"}),
     )
     .await;
+    assert_eq!(run.docker.heard(0).await, "a\n");
     conn.notify(
         "agent/message",
         json!({"workbenchId": "wb_1", "seq": 1, "message": "dup"}),
@@ -627,13 +789,21 @@ async fn nothing_flows_before_attach_and_a_duplicate_message_is_ignored() {
     .await;
     conn.notify(
         "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 3, "message": "gap"}),
+    )
+    .await;
+    assert_eq!(conn.try_recv_json(Duration::from_secs(3)).await, None);
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn.call("agent/attach", attach_params(1)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 1}));
+    conn.notify(
+        "agent/message",
         json!({"workbenchId": "wb_1", "seq": 2, "message": "b"}),
     )
     .await;
-    assert_eq!(run.docker.heard(0).await, "a\n");
     assert_eq!(run.docker.heard(0).await, "b\n");
 }
-
 #[tokio::test]
 async fn the_agent_outlives_the_connection_and_attach_replays_what_was_missed() {
     let run = start("replay", "t").await;
@@ -702,7 +872,7 @@ async fn attach_says_messages_gone_when_a_needed_message_is_no_longer_kept() {
 }
 
 #[tokio::test]
-async fn destroying_a_workbench_removes_its_agent() {
+async fn destroying_a_workbench_ends_its_agent_without_telling_the_server() {
     let run = start("destroy-agent", "t").await;
     let mut conn = run.server.accept().await;
     conn.initialize().await;
@@ -716,6 +886,391 @@ async fn destroying_a_workbench_removes_its_agent() {
     conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
         .await;
     run.docker.finish(0, Some(137));
+    assert_eq!(conn.try_recv_json(Duration::from_millis(300)).await, None);
     let answer = conn.call("agent/attach", attach_params(0)).await;
     assert_eq!(answer["error"]["code"], -32004);
+    ready_workbench(&mut conn).await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32005);
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    assert_eq!(run.docker.execs.lock().unwrap().len(), 2);
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+}
+async fn launch_plain(
+    server: Server,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    timing: Timing,
+    name: &str,
+    token: &str,
+    docker: Arc<dyn Docker>,
+) -> (Server, JoinHandle<Result<(), String>>, tempfile_dir::Dir) {
+    launch_on(
+        server,
+        tls,
+        timing,
+        name,
+        token,
+        docker,
+        Limits::default(),
+        "[/bin/agent, --acp]",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn it_connects_over_tls() {
+    let (server, tls) = Server::start_tls().await;
+    let (server, _task, _dir) = launch_plain(
+        server,
+        Some(tls),
+        timing(),
+        "tls",
+        "s3cret",
+        Arc::new(FakeDocker::default()),
+    )
+    .await;
+    let mut conn = server.accept().await;
+    assert_eq!(conn.authorization, "Bearer s3cret");
+    conn.initialize().await;
+    let answer = conn.call("offers/list", json!(null)).await;
+    assert_eq!(answer["result"]["offers"][0]["name"], "general");
+}
+
+#[tokio::test]
+async fn it_answers_the_servers_ping() {
+    let run = start("pong", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    conn.send_ping().await;
+    assert_eq!(conn.next_pong().await, vec![7]);
+}
+
+#[tokio::test]
+async fn a_connection_that_goes_silent_is_dropped() {
+    let mut t = timing();
+    t.silence_limit = Duration::from_millis(300);
+    t.ping_every = Duration::from_secs(60);
+    let (server, _task, _dir) = launch_plain(
+        Server::start().await,
+        None,
+        t,
+        "silent",
+        "t",
+        Arc::new(FakeDocker::default()),
+    )
+    .await;
+    let mut conn = server.accept().await;
+    conn.initialize().await;
+    let silent_since = Instant::now();
+    let _again = server.accept().await;
+    assert!(silent_since.elapsed() >= Duration::from_millis(300));
+    drop(conn);
+}
+
+#[tokio::test]
+async fn a_server_that_never_completes_the_upgrade_is_given_up_on() {
+    let mut t = timing();
+    t.connect_within = Duration::from_millis(200);
+    let (server, _task, _dir) = launch_plain(
+        Server::start().await,
+        None,
+        t,
+        "no-upgrade",
+        "t",
+        Arc::new(FakeDocker::default()),
+    )
+    .await;
+    let first = server.accept_tcp().await;
+    let _second = server.accept_tcp().await;
+    drop(first);
+}
+
+#[tokio::test]
+async fn a_request_before_initialize_is_answered_with_an_error() {
+    let run = start("early", "t").await;
+    let mut conn = run.server.accept().await;
+    let init = conn.recv_json().await;
+    conn.send_json(json!({"jsonrpc": "2.0", "id": 9, "method": "offers/list"}))
+        .await;
+    let early = conn.recv_json().await;
+    assert_eq!(early["id"], 9);
+    assert_eq!(early["error"]["code"], -32600);
+    conn.send_json(json!({"jsonrpc": "2.0", "id": init["id"], "result": {
+        "protocolVersion": 1, "workbenchProvider": {"id": "wprv_x", "name": "home"}}}))
+        .await;
+    let answer = conn.call("offers/list", json!(null)).await;
+    assert!(answer["result"].is_object());
+}
+
+#[tokio::test]
+async fn a_broken_reply_from_the_server_gets_no_answer() {
+    let run = start("broken", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    conn.send_json(
+        json!({"jsonrpc": "2.0", "id": 5, "result": {}, "error": {"code": 1, "message": "x"}}),
+    )
+    .await;
+    conn.send_json(json!({"jsonrpc": "2.0", "id": 6, "result": {}}))
+        .await;
+    assert_eq!(conn.try_recv_json(Duration::from_millis(300)).await, None);
+}
+
+#[tokio::test]
+async fn an_initialize_error_is_handled_when_it_arrives() {
+    let run = start("init-error", "t").await;
+    let mut conn = run.server.accept().await;
+    let init = conn.recv_json().await;
+    conn.send_json(json!({"jsonrpc": "2.0", "id": init["id"], "error": {
+        "code": -32000, "message": "Unsupported protocol version", "data": {"supported": [2]}}}))
+        .await;
+    conn.close(4001).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), run.task)
+        .await
+        .expect("it should stop")
+        .unwrap();
+    assert!(result.unwrap_err().contains("4001"));
+}
+
+#[tokio::test]
+async fn an_initialize_result_without_a_provider_is_not_a_connection() {
+    let run = start("init-bad", "t").await;
+    let mut conn = run.server.accept().await;
+    let init = conn.recv_json().await;
+    conn.send_json(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}}))
+        .await;
+    conn.send_json(json!({"jsonrpc": "2.0", "id": 9, "method": "offers/list"}))
+        .await;
+    let answer = conn.recv_json().await;
+    assert_eq!(answer["error"]["code"], -32600);
+    let started = Instant::now();
+    run.server.accept().await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn the_websocket_libraries_never_log_below_info() {
+    use std::io::Write;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    let sink = Sink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_env_filter(crate::log_filter(Some("trace")))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::trace!(target: "tungstenite::handshake::client", "authorization: Bearer secret");
+        tracing::debug!(target: "tokio_tungstenite", "authorization: Bearer secret");
+        tracing::trace!(target: "ducktory_workbench_docker", "kept");
+    });
+    let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("kept") && !logged.contains("secret"),
+        "{logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_sent_right_after_the_attach_reply_is_delivered() {
+    let run = start("attach-race", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert!(answer["result"].is_object());
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "m1"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "m1\n");
+    conn.drop_hard().await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 1}));
+}
+
+#[tokio::test]
+async fn a_message_with_a_newline_is_one_line_for_the_agent() {
+    let run = start("newline", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"a\":\n1}"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "{\"a\": 1}\n");
+}
+
+#[tokio::test]
+async fn a_message_for_a_workbench_without_an_agent_is_ignored() {
+    let run = start("no-agent", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "x"}),
+    )
+    .await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_none", "seq": 1, "message": "x"}),
+    )
+    .await;
+    let answer = conn.call("offers/list", json!(null)).await;
+    assert!(answer["result"].is_object());
+}
+
+#[tokio::test]
+async fn a_line_too_big_for_one_frame_is_dropped_and_never_kept() {
+    let run = start("big-line", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.say(0, &format!("{}\n", "\"".repeat(4_500_000)));
+    run.docker.say(0, "small\n");
+    assert_eq!(client_message(&mut conn).await, (1, "small".into()));
+    conn.drop_hard().await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(client_message(&mut conn).await, (1, "small".into()));
+}
+
+#[tokio::test]
+async fn the_byte_limit_evicts_old_messages() {
+    let limits = Limits {
+        messages: 100,
+        bytes: 10,
+    };
+    let run = start_limited("bytes", "t", Arc::default(), limits).await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    run.docker.say(0, "aaaa\nbbbb\ncccc\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32006);
+    conn.call("agent/attach", attach_params(1)).await;
+    assert_eq!(client_message(&mut conn).await, (2, "bbbb".into()));
+    assert_eq!(client_message(&mut conn).await, (3, "cccc".into()));
+}
+
+async fn assert_agent_lost(run: &Running, conn: &mut server::Conn) {
+    let exited = conn.recv_json().await;
+    assert_eq!(exited["method"], "agent/exited");
+    assert_eq!(exited["params"], json!({"workbenchId": "wb_1"}));
+    assert_eq!(run.docker.restarts.lock().unwrap().len(), 1);
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32005);
+    let answer = conn
+        .call(
+            "agent/start",
+            json!({"workbenchId": "wb_1", "harness": "echo"}),
+        )
+        .await;
+    assert_eq!(answer["result"], json!({}));
+    assert_eq!(run.docker.execs.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_agent_whose_stdout_fails_is_ended_and_removed() {
+    let run = start("stdout-error", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.fail_stdout(0);
+    assert_agent_lost(&run, &mut conn).await;
+}
+
+#[tokio::test]
+async fn an_agent_that_closes_stdout_but_keeps_running_is_ended_and_removed() {
+    let run = start("still-running", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.finish_running(0);
+    assert_agent_lost(&run, &mut conn).await;
+}
+
+#[tokio::test]
+async fn an_agent_whose_stdin_breaks_is_ended_and_removed() {
+    let run = start("stdin-error", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.break_stdin(0);
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "x"}),
+    )
+    .await;
+    assert_agent_lost(&run, &mut conn).await;
 }
