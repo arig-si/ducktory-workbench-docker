@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
+use crate::agent::Limits;
 use crate::config::Config;
 use crate::docker::Docker;
 use crate::provider::Provider;
@@ -54,7 +55,17 @@ async fn start(name: &str, token: &str) -> Running {
 }
 
 async fn start_with(name: &str, token: &str, docker: Arc<FakeDocker>) -> Running {
-    let (server, task, dir) = launch(name, token, docker.clone()).await;
+    start_limited(name, token, docker, Limits::default()).await
+}
+
+async fn start_limited(
+    name: &str,
+    token: &str,
+    docker: Arc<FakeDocker>,
+    limits: Limits,
+) -> Running {
+    let (server, task, dir) =
+        launch_with(name, token, docker.clone(), limits, "[/bin/agent, --acp]").await;
     Running {
         server,
         docker,
@@ -68,17 +79,38 @@ async fn launch(
     token: &str,
     docker: Arc<dyn Docker>,
 ) -> (Server, JoinHandle<Result<(), String>>, tempfile_dir::Dir) {
+    launch_with(
+        name,
+        token,
+        docker,
+        Limits::default(),
+        "[/bin/agent, --acp]",
+    )
+    .await
+}
+
+async fn launch_with(
+    name: &str,
+    token: &str,
+    docker: Arc<dyn Docker>,
+    limits: Limits,
+    command: &str,
+) -> (Server, JoinHandle<Result<(), String>>, tempfile_dir::Dir) {
     let server = Server::start().await;
     let dir = tempfile_dir::Dir::new(name);
     let token_file = dir.0.join("token");
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
+    let env_file = dir.0.join("agent.env");
+    std::fs::write(&env_file, "MODEL_KEY=sk-test\n").unwrap();
     let config = Config::parse(&format!(
-        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: alpine:3}}\n",
+        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, labels: {{os: linux}}, capacity: 4, image: alpine:3}}\nharnesses:\n  echo:\n    command: {}\n    env_file: {}\n",
         server.url,
-        token_file.display()
+        token_file.display(),
+        command,
+        env_file.display()
     ))
     .unwrap();
-    let provider: Arc<Provider> = Provider::new(&config, docker);
+    let provider: Arc<Provider> = Provider::with_limits(&config, docker, limits);
     let task = tokio::spawn(socket::run(
         provider,
         config.matara_url,
@@ -421,4 +453,269 @@ async fn workbenches_outlive_a_dropped_connection() {
     conn.initialize().await;
     let listed = conn.call("workbench/list", json!(null)).await;
     assert_eq!(listed["result"]["workbenches"], json!([w]));
+}
+
+async fn ready_workbench(conn: &mut server::Conn) {
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    changed(conn).await;
+}
+
+fn attach_params(last: u64) -> serde_json::Value {
+    json!({"workbenchId": "wb_1", "lastReceived": last})
+}
+
+async fn client_message(conn: &mut server::Conn) -> (u64, String) {
+    let m = conn.recv_json().await;
+    assert_eq!(m["method"], "client/message", "{m}");
+    assert_eq!(m["params"]["workbenchId"], "wb_1");
+    (
+        m["params"]["seq"].as_u64().unwrap(),
+        m["params"]["message"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn an_agent_runs_the_harness_command_with_its_env_file() {
+    let run = start("agent-start", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let answer = conn
+        .call(
+            "agent/start",
+            json!({"workbenchId": "wb_1", "harness": "echo"}),
+        )
+        .await;
+    assert_eq!(answer["result"], json!({}));
+    {
+        let execs = run.docker.execs.lock().unwrap();
+        assert_eq!(execs[0].command, ["/bin/agent", "--acp"]);
+        assert_eq!(execs[0].env, ["MODEL_KEY=sk-test"]);
+        assert!(
+            run.docker
+                .containers
+                .lock()
+                .unwrap()
+                .contains_key(&execs[0].container_id)
+        );
+    }
+    let answer = conn
+        .call(
+            "agent/start",
+            json!({"workbenchId": "wb_1", "harness": "echo"}),
+        )
+        .await;
+    assert_eq!(answer["result"], json!({}));
+    assert_eq!(run.docker.execs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn agent_start_fails_for_an_unsupported_harness_and_an_unknown_workbench() {
+    let run = start("agent-errors", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let answer = conn
+        .call(
+            "agent/start",
+            json!({"workbenchId": "wb_1", "harness": "ducktory"}),
+        )
+        .await;
+    assert_eq!(answer["error"]["code"], -32003);
+    assert_eq!(answer["error"]["message"], "Unsupported Harness");
+    let answer = conn
+        .call(
+            "agent/start",
+            json!({"workbenchId": "wb_x", "harness": "echo"}),
+        )
+        .await;
+    assert_eq!(answer["error"]["code"], -32004);
+    assert!(run.docker.execs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn attach_fails_for_an_unknown_workbench_and_a_workbench_without_an_agent() {
+    let run = start("attach-errors", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32004);
+    ready_workbench(&mut conn).await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32005);
+}
+
+#[tokio::test]
+async fn messages_flow_both_ways_once_attached_and_the_exit_code_is_reported() {
+    let run = start("flow", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    run.docker.say(0, "{\"early\":true}\n");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+    assert_eq!(
+        client_message(&mut conn).await,
+        (1, "{\"early\":true}".into())
+    );
+    run.docker.say(0, "{\"a\":1}\n{\"b\":2}\n");
+    assert_eq!(client_message(&mut conn).await, (2, "{\"a\":1}".into()));
+    assert_eq!(client_message(&mut conn).await, (3, "{\"b\":2}".into()));
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"hi\":1}"}),
+    )
+    .await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 2, "message": "{\"hi\":2}"}),
+    )
+    .await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_nope", "seq": 1, "message": "x"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "{\"hi\":1}\n");
+    assert_eq!(run.docker.heard(0).await, "{\"hi\":2}\n");
+    run.docker.finish(0, Some(3));
+    let exited = conn.recv_json().await;
+    assert_eq!(exited["method"], "agent/exited");
+    assert_eq!(
+        exited["params"],
+        json!({"workbenchId": "wb_1", "exitCode": 3})
+    );
+}
+
+#[tokio::test]
+async fn nothing_flows_before_attach_and_a_duplicate_message_is_ignored() {
+    let run = start("no-flow", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    run.docker.say(0, "one\n");
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "early"}),
+    )
+    .await;
+    let answer = conn.call("offers/list", json!(null)).await;
+    assert!(answer["result"].is_object());
+    conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(client_message(&mut conn).await.0, 1);
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "a"}),
+    )
+    .await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "dup"}),
+    )
+    .await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 2, "message": "b"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "a\n");
+    assert_eq!(run.docker.heard(0).await, "b\n");
+}
+
+#[tokio::test]
+async fn the_agent_outlives_the_connection_and_attach_replays_what_was_missed() {
+    let run = start("replay", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.say(0, "m1\nm2\n");
+    client_message(&mut conn).await;
+    client_message(&mut conn).await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "up"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "up\n");
+    conn.drop_hard().await;
+
+    run.docker.say(0, "m3\nm4\n");
+    run.docker.finish(0, Some(0));
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn.call("agent/attach", attach_params(2)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 1}));
+    assert_eq!(client_message(&mut conn).await, (3, "m3".into()));
+    assert_eq!(client_message(&mut conn).await, (4, "m4".into()));
+    let exited = conn.recv_json().await;
+    assert_eq!(
+        exited["params"],
+        json!({"workbenchId": "wb_1", "exitCode": 0})
+    );
+}
+
+#[tokio::test]
+async fn attach_says_messages_gone_when_a_needed_message_is_no_longer_kept() {
+    let limits = Limits {
+        messages: 3,
+        bytes: 1 << 20,
+    };
+    let run = start_limited("gone", "t", Arc::default(), limits).await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    run.docker.say(0, "1\n2\n3\n4\n5\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answer = conn.call("agent/attach", attach_params(1)).await;
+    assert_eq!(answer["error"]["code"], -32006);
+    assert_eq!(answer["error"]["message"], "Messages gone");
+    let answer = conn.call("agent/attach", attach_params(2)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+    assert_eq!(client_message(&mut conn).await, (3, "3".into()));
+    assert_eq!(client_message(&mut conn).await, (4, "4".into()));
+    assert_eq!(client_message(&mut conn).await, (5, "5".into()));
+    let answer = conn.call("agent/attach", attach_params(9)).await;
+    assert_eq!(answer["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn destroying_a_workbench_removes_its_agent() {
+    let run = start("destroy-agent", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    run.docker.finish(0, Some(137));
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32004);
 }

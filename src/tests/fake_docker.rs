@@ -2,9 +2,22 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use std::sync::Arc;
 
-use crate::docker::{ContainerSpec, Docker, Found, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL};
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::docker::{
+    ContainerSpec, Docker, ExecSpec, Found, OFFER_LABEL, PROVIDER_LABEL, Process, WORKBENCH_LABEL,
+};
+
+pub struct FakeProcess {
+    stdout: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    exit: Option<oneshot::Sender<Option<i64>>>,
+    stdin: Arc<tokio::sync::Mutex<BufReader<DuplexStream>>>,
+}
 
 #[derive(Default)]
 pub struct FakeDocker {
@@ -12,9 +25,39 @@ pub struct FakeDocker {
     pub fail_with: Mutex<Option<String>>,
     pub delay: Mutex<Duration>,
     pub created: Mutex<u32>,
+    pub execs: Mutex<Vec<ExecSpec>>,
+    pub processes: Mutex<Vec<FakeProcess>>,
 }
 
 impl FakeDocker {
+    pub fn say(&self, process: usize, text: &str) {
+        let processes = self.processes.lock().unwrap();
+        let _ = processes[process]
+            .stdout
+            .as_ref()
+            .unwrap()
+            .send(text.as_bytes().to_vec());
+    }
+
+    pub fn finish(&self, process: usize, code: Option<i64>) {
+        let mut processes = self.processes.lock().unwrap();
+        processes[process].stdout = None;
+        let _ = processes[process].exit.take().unwrap().send(code);
+    }
+
+    pub async fn heard(&self, process: usize) -> String {
+        let stdin = self.processes.lock().unwrap()[process].stdin.clone();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            stdin.lock().await.read_line(&mut line),
+        )
+        .await
+        .expect("the agent heard nothing")
+        .unwrap();
+        line
+    }
+
     pub fn preexisting(
         &self,
         provider: &str,
@@ -80,5 +123,31 @@ impl Docker for FakeDocker {
     async fn remove(&self, container_id: &str) -> Result<(), String> {
         self.containers.lock().unwrap().remove(container_id);
         Ok(())
+    }
+
+    async fn exec(&self, spec: &ExecSpec) -> Result<Process, String> {
+        if !self
+            .containers
+            .lock()
+            .unwrap()
+            .contains_key(&spec.container_id)
+        {
+            return Err("no such container".into());
+        }
+        self.execs.lock().unwrap().push(spec.clone());
+        let (stdout_tx, mut stdout_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let (writer, reader) = tokio::io::duplex(1 << 20);
+        self.processes.lock().unwrap().push(FakeProcess {
+            stdout: Some(stdout_tx),
+            exit: Some(exit_tx),
+            stdin: Arc::new(tokio::sync::Mutex::new(BufReader::new(reader))),
+        });
+        let stdout = futures_util::stream::poll_fn(move |cx| stdout_rx.poll_recv(cx)).boxed();
+        Ok(Process {
+            stdin: Box::pin(writer),
+            stdout,
+            exit: Box::pin(async move { exit_rx.await.unwrap_or(None) }),
+        })
     }
 }

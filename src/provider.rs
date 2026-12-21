@@ -6,10 +6,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::{Config, Offer};
-use crate::docker::{ContainerSpec, Docker, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL};
+use crate::agent::{Agent, Limits};
+use crate::config::{Config, Harness, Offer, read_env_file};
+use crate::docker::{
+    ContainerSpec, Docker, ExecSpec, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL,
+};
 use crate::rpc::{
-    self, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError, UNKNOWN_OFFER,
+    self, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError, UNKNOWN_AGENT,
+    UNKNOWN_OFFER, UNKNOWN_WORKBENCH, UNSUPPORTED_HARNESS,
 };
 
 pub type Out = UnboundedSender<String>;
@@ -71,10 +75,14 @@ struct Inner {
     provider_id: Option<String>,
     conn: Option<Out>,
     workbenches: BTreeMap<String, Workbench>,
+    agents: BTreeMap<String, Arc<Agent>>,
 }
 
 pub struct Provider {
     offers: Vec<Offer>,
+    harnesses: BTreeMap<String, Harness>,
+    limits: Limits,
+    starting: tokio::sync::Mutex<()>,
     offers_json: Value,
     docker: Arc<dyn Docker>,
     inner: Mutex<Inner>,
@@ -90,6 +98,10 @@ fn string_param(params: &Value, name: &str) -> Result<String, RpcError> {
 
 impl Provider {
     pub fn new(config: &Config, docker: Arc<dyn Docker>) -> Arc<Provider> {
+        Provider::with_limits(config, docker, Limits::default())
+    }
+
+    pub fn with_limits(config: &Config, docker: Arc<dyn Docker>, limits: Limits) -> Arc<Provider> {
         let offers = config
             .offers
             .iter()
@@ -97,6 +109,9 @@ impl Provider {
             .collect::<Vec<_>>();
         Arc::new(Provider {
             offers: config.offers.clone(),
+            harnesses: config.harnesses.clone(),
+            limits,
+            starting: tokio::sync::Mutex::new(()),
             offers_json: json!({ "offers": offers }),
             docker,
             inner: Mutex::default(),
@@ -116,7 +131,24 @@ impl Provider {
     }
 
     pub fn disconnected(&self) {
-        self.inner.lock().unwrap().conn = None;
+        let mut inner = self.inner.lock().unwrap();
+        inner.conn = None;
+        for agent in inner.agents.values() {
+            agent.detach();
+        }
+    }
+
+    pub fn notification(&self, method: &str, params: &Value) {
+        if method != "agent/message" {
+            return;
+        }
+        let Some(id) = params.get("workbenchId").and_then(Value::as_str) else {
+            return;
+        };
+        let agent = self.inner.lock().unwrap().agents.get(id).cloned();
+        if let Some(agent) = agent {
+            agent.deliver(params);
+        }
     }
 
     fn notify(&self, method: &str, params: Value) {
@@ -159,13 +191,15 @@ impl Provider {
         Ok(())
     }
 
-    pub async fn handle(self: &Arc<Self>, request: &Request) -> Reply {
+    pub async fn handle(self: &Arc<Self>, request: &Request, out: &Out) -> Reply {
         let params = &request.params;
         match request.method.as_str() {
             "offers/list" => Ok(self.offers_json.clone()).into(),
             "workbench/list" => self.list().await.into(),
             "workbench/create" => self.create(params).await,
             "workbench/destroy" => self.destroy(params).await.into(),
+            "agent/start" => self.start_agent(params).await.into(),
+            "agent/attach" => self.attach(params, out).await,
             _ => Err(RpcError::new(METHOD_NOT_FOUND)).into(),
         }
     }
@@ -283,7 +317,80 @@ impl Provider {
             .remove(&container)
             .await
             .map_err(RpcError::internal)?;
-        self.inner.lock().unwrap().workbenches.remove(&id);
+        let mut inner = self.inner.lock().unwrap();
+        inner.workbenches.remove(&id);
+        if let Some(agent) = inner.agents.remove(&id) {
+            agent.close();
+        }
         Ok(json!({}))
+    }
+
+    async fn start_agent(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = string_param(params, "workbenchId")?;
+        let harness_name = string_param(params, "harness")?;
+        self.adopt().await?;
+        let _starting = self.starting.lock().await;
+        let container = {
+            let inner = self.inner.lock().unwrap();
+            let workbench = inner
+                .workbenches
+                .get(&id)
+                .ok_or(RpcError::new(UNKNOWN_WORKBENCH))?;
+            if inner.agents.contains_key(&id) {
+                return Ok(json!({}));
+            }
+            match (&workbench.state, &workbench.container) {
+                (State::Ready, Some(container)) => container.clone(),
+                _ => return Err(RpcError::internal("The Workbench is not ready")),
+            }
+        };
+        let harness = self
+            .harnesses
+            .get(&harness_name)
+            .ok_or(RpcError::new(UNSUPPORTED_HARNESS))?;
+        let env = match &harness.env_file {
+            Some(path) => read_env_file(path).map_err(RpcError::internal)?,
+            None => Vec::new(),
+        };
+        let spec = ExecSpec {
+            container_id: container,
+            command: harness.command.clone(),
+            env,
+        };
+        let process = self.docker.exec(&spec).await.map_err(RpcError::internal)?;
+        let agent = Agent::start(id.clone(), process, self.limits);
+        self.inner.lock().unwrap().agents.insert(id, agent);
+        Ok(json!({}))
+    }
+
+    async fn attach(&self, params: &Value, out: &Out) -> Reply {
+        let prepared = (|| {
+            let id = string_param(params, "workbenchId")?;
+            let last = params
+                .get("lastReceived")
+                .and_then(Value::as_u64)
+                .ok_or(RpcError::new(INVALID_PARAMS))?;
+            let inner = self.inner.lock().unwrap();
+            if !inner.workbenches.contains_key(&id) {
+                return Err(RpcError::new(UNKNOWN_WORKBENCH));
+            }
+            let agent = inner
+                .agents
+                .get(&id)
+                .cloned()
+                .ok_or(RpcError::new(UNKNOWN_AGENT))?;
+            let received = agent.prepare_attach(last)?;
+            Ok((agent, received))
+        })();
+        match prepared {
+            Err(e) => Err(e).into(),
+            Ok((agent, received)) => {
+                let out = out.clone();
+                Reply {
+                    result: Ok(json!({"lastReceived": received})),
+                    after: Some(Box::pin(async move { agent.attach(out) })),
+                }
+            }
+        }
     }
 }

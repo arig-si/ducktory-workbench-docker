@@ -243,7 +243,7 @@ async fn talk(
                 let provider = Arc::clone(provider);
                 let out = out.clone();
                 tokio::spawn(async move {
-                    let reply = provider.handle(&request).await;
+                    let reply = provider.handle(&request, &out).await;
                     let _ = out.send(match reply.result {
                         Ok(result) => rpc::result(&request.id, result),
                         Err(e) => rpc::error(&request.id, &e),
@@ -252,6 +252,9 @@ async fn talk(
                         tokio::spawn(after);
                     }
                 });
+            }
+            Incoming::Notification { method, params } if initialized => {
+                provider.notification(&method, &params);
             }
             Incoming::Invalid { id, error } => {
                 let _ = out.send(rpc::error(&id, &error));

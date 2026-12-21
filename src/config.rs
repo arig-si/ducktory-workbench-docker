@@ -72,6 +72,35 @@ impl Config {
     }
 }
 
+pub fn read_env_file(path: &Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read the env file {}: {e}", path.display()))?;
+    Ok(parse_env(&text))
+}
+
+pub fn parse_env(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (name, value) = line.split_once('=')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let value = value.trim();
+            let unquoted = ['"', '\'']
+                .iter()
+                .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
+                .unwrap_or(value);
+            Some(format!("{name}={unquoted}"))
+        })
+        .collect()
+}
+
 pub fn read_token(path: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the token file {}: {e}", path.display()))?;
@@ -118,6 +147,16 @@ harnesses:
         )
         .unwrap();
         assert!(c.harnesses.is_empty() && c.offers[0].labels.is_empty());
+    }
+
+    #[test]
+    fn an_env_file_has_one_variable_per_line() {
+        let text =
+            "# model\nANTHROPIC_API_KEY=sk-1\n\nexport A=\"x y\"\nB='z'\nC=a=b\n=nothing\njunk\n";
+        assert_eq!(
+            parse_env(text),
+            ["ANTHROPIC_API_KEY=sk-1", "A=x y", "B=z", "C=a=b"]
+        );
     }
 
     #[test]

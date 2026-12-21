@@ -74,3 +74,86 @@ async fn an_image_that_cannot_be_pulled_fails_the_workbench() {
     };
     assert!(engine.create(&spec).await.is_err());
 }
+
+const SCRIPT: &str = r#"echo "key:$MODEL_KEY"; while read line; do [ "$line" = quit ] && exit 3; echo "echo:$line"; done"#;
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_script_stands_in_for_an_agent_inside_the_container() {
+    let provider_id = format!("wprv_testagent{}", std::process::id());
+    let engine = Arc::new(Engine::connect().unwrap());
+    let _cleanup = Cleanup(engine.clone(), provider_id.clone());
+    let command = format!("[sh, -c, '{SCRIPT}']");
+    let (server, task, _dir) = super::launch_with(
+        "real-agent",
+        "t",
+        engine.clone(),
+        crate::agent::Limits::default(),
+        &command,
+    )
+    .await;
+    let mut conn = server.accept().await;
+    conn.initialize_as(&provider_id).await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    let w = changed(&mut conn).await;
+    assert_eq!(w["state"], "ready", "{w}");
+
+    let answer = conn
+        .call(
+            "agent/start",
+            json!({"workbenchId": "wb_1", "harness": "echo"}),
+        )
+        .await;
+    assert_eq!(answer["result"], json!({}), "{answer}");
+    let answer = conn
+        .call(
+            "agent/attach",
+            json!({"workbenchId": "wb_1", "lastReceived": 0}),
+        )
+        .await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+    let next = |m: serde_json::Value| (m["params"]["seq"].clone(), m["params"]["message"].clone());
+    assert_eq!(
+        next(conn.recv_json().await),
+        (json!(1), json!("key:sk-test"))
+    );
+
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"hello\":1}"}),
+    )
+    .await;
+    assert_eq!(
+        next(conn.recv_json().await),
+        (json!(2), json!("echo:{\"hello\":1}"))
+    );
+
+    conn.drop_hard().await;
+    let mut conn = server.accept().await;
+    conn.initialize_as(&provider_id).await;
+    let answer = conn
+        .call(
+            "agent/attach",
+            json!({"workbenchId": "wb_1", "lastReceived": 1}),
+        )
+        .await;
+    assert_eq!(answer["result"], json!({"lastReceived": 1}));
+    assert_eq!(
+        next(conn.recv_json().await),
+        (json!(2), json!("echo:{\"hello\":1}"))
+    );
+
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 2, "message": "quit"}),
+    )
+    .await;
+    let exited = conn.recv_json().await;
+    assert_eq!(exited["method"], "agent/exited");
+    assert_eq!(exited["params"]["exitCode"], 3);
+
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    task.abort();
+}
