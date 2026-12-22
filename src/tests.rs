@@ -402,6 +402,42 @@ async fn a_workbench_is_answered_at_once_and_then_reported_ready() {
 }
 
 #[tokio::test]
+async fn a_workbench_joins_the_configured_network_and_carries_the_configured_labels() {
+    let server = Server::start().await;
+    let dir = tempfile_dir::Dir::new("network");
+    let token_file = dir.0.join("token");
+    std::fs::write(&token_file, "s3cret\n").unwrap();
+    let config = Config::parse(&format!(
+        "matara_url: {}\ntoken_file: {}\noffers:\n  - {{name: general, capacity: 1, image: alpine:3}}\nworkbenches:\n  network: benches\n  labels: {{project: benches}}\n",
+        server.url,
+        token_file.display(),
+    ))
+    .unwrap();
+    let docker = Arc::new(FakeDocker::default());
+    let provider = Provider::new(&config, docker.clone(), "unused".into());
+    let task = tokio::spawn(socket::run(
+        provider,
+        socket::Settings {
+            url: config.matara_url,
+            token_file: config.token_file,
+            timing: Timing::default(),
+            tls: None,
+        },
+    ));
+    let mut conn = server.accept().await;
+    conn.initialize().await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    changed(&mut conn).await;
+    let containers = docker.containers.lock().unwrap().clone();
+    let (spec, _) = containers.values().next().unwrap();
+    assert_eq!(spec.network.as_deref(), Some("benches"));
+    assert_eq!(spec.labels["project"], "benches");
+    assert_eq!(spec.labels[crate::docker::WORKBENCH_LABEL], "wb_1");
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_repeated_create_makes_nothing_more() {
     let run = start("repeat", "t").await;
     let mut conn = run.server.accept().await;

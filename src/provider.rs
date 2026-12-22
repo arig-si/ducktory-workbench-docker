@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, Delivery, Limits};
-use crate::config::{Config, Ducktory, Harnesses, Offer, read_env_file};
+use crate::config::{Config, Ducktory, Harnesses, Offer, Workbenches, read_env_file};
 use crate::docker::{
     ContainerSpec, Docker, ExecSpec, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL,
 };
@@ -94,6 +94,7 @@ struct Inner {
 pub struct Provider {
     offers: Vec<Offer>,
     harnesses: Harnesses,
+    workbenches: Workbenches,
     agent_executable: PathBuf,
     limits: Limits,
     offers_json: Value,
@@ -193,6 +194,7 @@ impl Provider {
         Arc::new(Provider {
             offers: config.offers.clone(),
             harnesses: config.harnesses.clone(),
+            workbenches: config.workbenches.clone(),
             agent_executable,
             limits,
             offers_json: json!({ "offers": offers }),
@@ -415,13 +417,16 @@ impl Provider {
     }
 
     async fn provision(&self, id: String, offer: Offer, provider_id: String, generation: u64) {
+        let mut labels = self.workbenches.labels.clone();
+        labels.extend([
+            (PROVIDER_LABEL.to_string(), provider_id),
+            (WORKBENCH_LABEL.to_string(), id.clone()),
+            (OFFER_LABEL.to_string(), offer.name),
+        ]);
         let spec = ContainerSpec {
             image: offer.image,
-            labels: BTreeMap::from([
-                (PROVIDER_LABEL.to_string(), provider_id),
-                (WORKBENCH_LABEL.to_string(), id.clone()),
-                (OFFER_LABEL.to_string(), offer.name),
-            ]),
+            labels,
+            network: self.workbenches.network.clone(),
         };
         let outcome = self.docker.create(&spec).await;
         let (changed, orphan) = {

@@ -25,6 +25,7 @@ pub const OFFER_LABEL: &str = "si.arig.ducktory.offer";
 pub struct ContainerSpec {
     pub image: String,
     pub labels: BTreeMap<String, String>,
+    pub network: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +121,7 @@ impl Docker for Engine {
             labels: Some(spec.labels.clone().into_iter().collect()),
             host_config: Some(HostConfig {
                 init: Some(true),
+                network_mode: spec.network.clone(),
                 restart_policy: Some(RestartPolicy {
                     name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
                     maximum_retry_count: None,

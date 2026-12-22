@@ -25,6 +25,10 @@ offers:
     labels: { os: linux }
     capacity: 4
     image: ghcr.io/arig-si/matara-workbench:latest
+workbenches:
+  network: matara-workbenches
+  labels:
+    com.docker.compose.project: matara-workbenches
 harnesses:
   claude-code:
     command: [/opt/matara/bin/claude-agent-acp]
@@ -37,6 +41,8 @@ harnesses:
 | `token_file` | A file holding the token Matara issued to the Workbench Provider. It is read again before each connection attempt, so a new token needs no restart. |
 | `offers[].name`, `labels`, `capacity` | What `offers/list` answers. `capacity` is the number of Workbenches of the offer that exist at once. |
 | `offers[].image` | The Docker image of the offer's Workbenches. |
+| `workbenches.network` | Optional. The Docker network every Workbench container joins. It must exist. Default: Docker's default network. |
+| `workbenches.labels` | Optional. Labels every Workbench container gets beside the three the provider sets itself, whose names are refused here. |
 | `kept_messages`, `kept_mebibytes` | Optional. How many `client/message`s, and how many MiB of them, the provider keeps per agent for `agent/attach`. Default 50000 and 128. |
 | `ack_interval_milliseconds` | Optional. The longest the provider waits before it acknowledges received `agent/message`s with `messages/ack`, and the least between two acknowledgements. Default 1000. |
 | `harnesses.<name>.command` | The command and arguments that start the agent inside the container. The image must contain it. |

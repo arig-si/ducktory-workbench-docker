@@ -111,6 +111,7 @@ impl FakeDocker {
             (OFFER_LABEL.to_string(), offer.to_string()),
         ]);
         let spec = ContainerSpec {
+            network: None,
             image: "x".into(),
             labels,
         };
