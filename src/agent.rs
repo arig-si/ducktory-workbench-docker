@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ pub type Lost = Arc<dyn Fn() + Send + Sync>;
 pub struct Limits {
     pub messages: usize,
     pub bytes: usize,
+    pub ack_interval: Duration,
 }
 
 impl Default for Limits {
@@ -26,6 +28,7 @@ impl Default for Limits {
         Limits {
             messages: 50_000,
             bytes: 128 << 20,
+            ack_interval: Duration::from_secs(1),
         }
     }
 }
@@ -86,6 +89,7 @@ struct State {
     kept: VecDeque<(u64, String)>,
     kept_bytes: usize,
     received: u64,
+    ack_scheduled: bool,
     attached: Option<Out>,
     exit: Option<Option<i64>>,
     closed: bool,
@@ -108,6 +112,19 @@ fn client_message(workbench_id: &str, seq: u64, message: &str) -> String {
     )
 }
 
+impl State {
+    fn drop_through(&mut self, last_received: u64) {
+        while let Some((seq, _)) = self.kept.front() {
+            if *seq > last_received {
+                break;
+            }
+            if let Some((_, line)) = self.kept.pop_front() {
+                self.kept_bytes -= line.len();
+            }
+        }
+    }
+}
+
 impl Agent {
     pub fn start(
         workbench_id: String,
@@ -125,6 +142,7 @@ impl Agent {
                 kept: VecDeque::new(),
                 kept_bytes: 0,
                 received: 0,
+                ack_scheduled: false,
                 attached: None,
                 exit: None,
                 closed: false,
@@ -293,13 +311,7 @@ impl Agent {
         if first_kept > last_received + 1 {
             return Err(RpcError::new(MESSAGES_GONE));
         }
-        while let Some((seq, _)) = state.kept.front() {
-            if *seq > last_received {
-                break;
-            }
-            let (_, line) = state.kept.pop_front().unwrap_or_default();
-            state.kept_bytes -= line.len();
-        }
+        state.drop_through(last_received);
         if out.is_closed() {
             return Ok(());
         }
@@ -321,7 +333,7 @@ impl Agent {
         self.state.lock().unwrap().attached = None;
     }
 
-    pub fn deliver(&self, params: &Value) -> Delivery {
+    pub fn deliver(self: &Arc<Self>, params: &Value) -> Delivery {
         let (Some(seq), Some(message)) = (
             params.get("seq").and_then(Value::as_u64),
             params.get("message").and_then(Value::as_str),
@@ -339,7 +351,36 @@ impl Agent {
         state.received = seq;
         let line = message.replace(['\r', '\n'], " ");
         let _ = self.stdin.send(line);
+        if !state.ack_scheduled {
+            state.ack_scheduled = true;
+            let agent = Arc::downgrade(self);
+            let interval = self.limits.ack_interval;
+            tokio::spawn(async move {
+                tokio::time::sleep(interval).await;
+                if let Some(agent) = agent.upgrade() {
+                    agent.ack();
+                }
+            });
+        }
         Delivery::Delivered
+    }
+
+    fn ack(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.ack_scheduled = false;
+        if let Some(out) = &state.attached {
+            let _ = out.send(rpc::notification(
+                "messages/ack",
+                json!({"workbenchId": self.workbench_id, "lastReceived": state.received}),
+            ));
+        }
+    }
+
+    pub fn confirm(&self, last_received: u64) {
+        let mut state = self.state.lock().unwrap();
+        if last_received <= state.sent {
+            state.drop_through(last_received);
+        }
     }
 
     pub fn close(&self) {

@@ -866,6 +866,7 @@ async fn attach_says_messages_gone_when_a_needed_message_is_no_longer_kept() {
     let limits = Limits {
         messages: 3,
         bytes: 1 << 20,
+        ..Limits::default()
     };
     let run = start_limited("gone", "t", Arc::default(), limits).await;
     let mut conn = run.server.accept().await;
@@ -1206,6 +1207,7 @@ async fn the_byte_limit_evicts_old_messages() {
     let limits = Limits {
         messages: 100,
         bytes: 10,
+        ..Limits::default()
     };
     let run = start_limited("bytes", "t", Arc::default(), limits).await;
     let mut conn = run.server.accept().await;
@@ -1355,4 +1357,81 @@ async fn stopping_a_workbench_without_an_agent_succeeds_and_an_unknown_one_fails
         .await;
     assert_eq!(answer["result"], json!({}));
     assert!(run.docker.restarts.lock().unwrap().is_empty());
+}
+
+async fn started_agent(name: &str, ack_interval: Duration) -> (Running, server::Conn) {
+    let limits = Limits {
+        ack_interval,
+        ..Limits::default()
+    };
+    let run = start_limited(name, "t", Arc::default(), limits).await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    (run, conn)
+}
+
+#[tokio::test]
+async fn received_agent_messages_are_acknowledged_at_most_once_per_interval() {
+    let (_run, mut conn) = started_agent("ack-out", Duration::from_millis(300)).await;
+    for seq in 1..=3 {
+        conn.notify(
+            "agent/message",
+            json!({"workbenchId": "wb_1", "seq": seq, "message": "x"}),
+        )
+        .await;
+    }
+    let ack = conn.recv_json().await;
+    assert_eq!(ack["method"], "messages/ack");
+    assert_eq!(
+        ack["params"],
+        json!({"workbenchId": "wb_1", "lastReceived": 3})
+    );
+    assert_eq!(conn.try_recv_json(Duration::from_millis(600)).await, None);
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 4, "message": "y"}),
+    )
+    .await;
+    let ack = conn.recv_json().await;
+    assert_eq!(ack["params"]["lastReceived"], 4);
+}
+
+#[tokio::test]
+async fn an_ack_from_the_server_drops_the_client_messages_it_confirms() {
+    let (run, mut conn) = started_agent("ack-in", Duration::from_secs(1)).await;
+    run.docker.say(0, "m1\nm2\nm3\n");
+    for _ in 0..3 {
+        client_message(&mut conn).await;
+    }
+    conn.notify(
+        "messages/ack",
+        json!({"workbenchId": "wb_1", "lastReceived": 99}),
+    )
+    .await;
+    conn.notify(
+        "messages/ack",
+        json!({"workbenchId": "wb_nope", "lastReceived": 1}),
+    )
+    .await;
+    conn.notify(
+        "messages/ack",
+        json!({"workbenchId": "wb_1", "lastReceived": 2}),
+    )
+    .await;
+    conn.drop_hard().await;
+
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32006);
+    let answer = conn.call("agent/attach", attach_params(2)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 0}));
+    assert_eq!(client_message(&mut conn).await, (3, "m3".into()));
 }

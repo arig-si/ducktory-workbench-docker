@@ -15,6 +15,12 @@ pub struct Config {
     pub kept_messages: usize,
     #[serde(default = "default_kept_mebibytes")]
     pub kept_mebibytes: usize,
+    #[serde(default = "default_ack_interval_milliseconds")]
+    pub ack_interval_milliseconds: u64,
+}
+
+fn default_ack_interval_milliseconds() -> u64 {
+    1000
 }
 
 fn default_kept_messages() -> usize {
@@ -173,8 +179,14 @@ impl Config {
         if !(self.matara_url.starts_with("ws://") || self.matara_url.starts_with("wss://")) {
             return Err("matara_url must start with ws:// or wss://".into());
         }
-        if self.kept_messages == 0 || self.kept_mebibytes == 0 {
-            return Err("kept_messages and kept_mebibytes must be at least 1".into());
+        if self.kept_messages == 0
+            || self.kept_mebibytes == 0
+            || self.ack_interval_milliseconds == 0
+        {
+            return Err(
+                "kept_messages, kept_mebibytes and ack_interval_milliseconds must be at least 1"
+                    .into(),
+            );
         }
         let mut names = BTreeSet::new();
         for offer in &self.offers {
@@ -422,6 +434,8 @@ mod kept_tests {
         let config =
             Config::parse(&format!("{BASE}kept_messages: 50\nkept_mebibytes: 2\n")).unwrap();
         assert_eq!((config.kept_messages, config.kept_mebibytes), (50, 2));
+        assert_eq!(config.ack_interval_milliseconds, 1000);
         assert!(Config::parse(&format!("{BASE}kept_messages: 0\n")).is_err());
+        assert!(Config::parse(&format!("{BASE}ack_interval_milliseconds: 0\n")).is_err());
     }
 }

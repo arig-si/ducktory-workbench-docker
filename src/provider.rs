@@ -174,6 +174,7 @@ impl Provider {
         let limits = Limits {
             messages: config.kept_messages,
             bytes: config.kept_mebibytes << 20,
+            ack_interval: std::time::Duration::from_millis(config.ack_interval_milliseconds),
         };
         Provider::with_limits(config, docker, agent_executable, limits)
     }
@@ -221,13 +222,21 @@ impl Provider {
     }
 
     pub fn notification(&self, method: &str, params: &Value) -> bool {
-        if method != "agent/message" {
+        if method != "agent/message" && method != "messages/ack" {
             return true;
         }
         let Some(id) = params.get("workbenchId").and_then(Value::as_str) else {
             return true;
         };
         let agent = self.inner.lock().unwrap().agents.get(id).cloned();
+        if method == "messages/ack" {
+            if let (Some(agent), Some(last)) =
+                (agent, params.get("lastReceived").and_then(Value::as_u64))
+            {
+                agent.confirm(last);
+            }
+            return true;
+        }
         !matches!(
             agent.map(|agent| agent.deliver(params)),
             Some(Delivery::OutOfOrder)

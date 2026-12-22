@@ -115,7 +115,7 @@ async fn a_script_stands_in_for_an_agent_inside_the_container() {
     assert_eq!(answer["result"], json!({"lastReceived": 0}));
     let next = |m: serde_json::Value| (m["params"]["seq"].clone(), m["params"]["message"].clone());
     assert_eq!(
-        next(conn.recv_json().await),
+        next(conn.recv_json_without_acks().await),
         (json!(1), json!("key:sk-test"))
     );
 
@@ -125,7 +125,7 @@ async fn a_script_stands_in_for_an_agent_inside_the_container() {
     )
     .await;
     assert_eq!(
-        next(conn.recv_json().await),
+        next(conn.recv_json_without_acks().await),
         (json!(2), json!("echo:{\"hello\":1}"))
     );
 
@@ -140,7 +140,7 @@ async fn a_script_stands_in_for_an_agent_inside_the_container() {
         .await;
     assert_eq!(answer["result"], json!({"lastReceived": 1}));
     assert_eq!(
-        next(conn.recv_json().await),
+        next(conn.recv_json_without_acks().await),
         (json!(2), json!("echo:{\"hello\":1}"))
     );
 
@@ -149,7 +149,7 @@ async fn a_script_stands_in_for_an_agent_inside_the_container() {
         json!({"workbenchId": "wb_1", "seq": 2, "message": "quit"}),
     )
     .await;
-    let exited = conn.recv_json().await;
+    let exited = conn.recv_json_without_acks().await;
     assert_eq!(exited["method"], "agent/exited");
     assert_eq!(exited["params"]["exitCode"], 3);
 
@@ -266,7 +266,7 @@ async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
         json!({"workbenchId": "wb_1", "seq": 1, "message": initialize.to_string()}),
     )
     .await;
-    let reply = conn.recv_json().await;
+    let reply = conn.recv_json_without_acks().await;
     assert_eq!(reply["method"], "client/message", "{reply}");
     let answer: serde_json::Value =
         serde_json::from_str(reply["params"]["message"].as_str().unwrap()).unwrap();
