@@ -101,11 +101,24 @@ pub struct Agent {
     stop: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
 }
 
-fn client_message(workbench_id: &str, seq: u64, message: &str) -> String {
+fn client_message(workbench_id: &str, seq: u64, last_received: u64, message: &str) -> String {
     rpc::notification(
         "client/message",
-        json!({"workbenchId": workbench_id, "seq": seq, "message": message}),
+        json!({"workbenchId": workbench_id, "seq": seq, "lastReceived": last_received, "message": message}),
     )
+}
+
+impl State {
+    fn drop_through(&mut self, last_received: u64) {
+        while let Some((seq, _)) = self.kept.front() {
+            if *seq > last_received {
+                break;
+            }
+            if let Some((_, line)) = self.kept.pop_front() {
+                self.kept_bytes -= line.len();
+            }
+        }
+    }
 }
 
 impl Agent {
@@ -196,7 +209,7 @@ impl Agent {
             return;
         }
         let seq = state.sent + 1;
-        let frame = client_message(&self.workbench_id, seq, &line);
+        let frame = client_message(&self.workbench_id, seq, state.received, &line);
         if frame.len() > MAX_FRAME {
             tracing::error!(workbench = %self.workbench_id, bytes = frame.len(), "dropping an agent message that does not fit in one frame");
             return;
@@ -293,13 +306,7 @@ impl Agent {
         if first_kept > last_received + 1 {
             return Err(RpcError::new(MESSAGES_GONE));
         }
-        while let Some((seq, _)) = state.kept.front() {
-            if *seq > last_received {
-                break;
-            }
-            let (_, line) = state.kept.pop_front().unwrap_or_default();
-            state.kept_bytes -= line.len();
-        }
+        state.drop_through(last_received);
         if out.is_closed() {
             return Ok(());
         }
@@ -308,7 +315,12 @@ impl Agent {
             json!({"lastReceived": state.received}),
         ));
         for (seq, line) in &state.kept {
-            let _ = out.send(client_message(&self.workbench_id, *seq, line));
+            let _ = out.send(client_message(
+                &self.workbench_id,
+                *seq,
+                state.received,
+                line,
+            ));
         }
         if let Some(code) = state.exit {
             let _ = out.send(self.exited(code));
@@ -322,8 +334,9 @@ impl Agent {
     }
 
     pub fn deliver(&self, params: &Value) -> Delivery {
-        let (Some(seq), Some(message)) = (
+        let (Some(seq), Some(confirmed), Some(message)) = (
             params.get("seq").and_then(Value::as_u64),
+            params.get("lastReceived").and_then(Value::as_u64),
             params.get("message").and_then(Value::as_str),
         ) else {
             return Delivery::Ignored;
@@ -337,6 +350,9 @@ impl Agent {
             return Delivery::OutOfOrder;
         }
         state.received = seq;
+        if confirmed <= state.sent {
+            state.drop_through(confirmed);
+        }
         let line = message.replace(['\r', '\n'], " ");
         let _ = self.stdin.send(line);
         Delivery::Delivered

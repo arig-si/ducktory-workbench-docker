@@ -750,17 +750,17 @@ async fn messages_flow_both_ways_once_attached_and_the_exit_code_is_reported() {
     assert_eq!(client_message(&mut conn).await, (3, "{\"b\":2}".into()));
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"hi\":1}"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "{\"hi\":1}"}),
     )
     .await;
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 2, "message": "{\"hi\":2}"}),
+        json!({"workbenchId": "wb_1", "seq": 2, "lastReceived": 0, "message": "{\"hi\":2}"}),
     )
     .await;
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_nope", "seq": 1, "message": "x"}),
+        json!({"workbenchId": "wb_nope", "seq": 1, "lastReceived": 0, "message": "x"}),
     )
     .await;
     assert_eq!(run.docker.heard(0).await, "{\"hi\":1}\n");
@@ -788,7 +788,7 @@ async fn nothing_flows_before_attach_and_an_out_of_order_message_closes_the_conn
     run.docker.say(0, "one\n");
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "early"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "early"}),
     )
     .await;
     let answer = conn.call("offers/list", json!(null)).await;
@@ -797,18 +797,18 @@ async fn nothing_flows_before_attach_and_an_out_of_order_message_closes_the_conn
     assert_eq!(client_message(&mut conn).await.0, 1);
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "a"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "a"}),
     )
     .await;
     assert_eq!(run.docker.heard(0).await, "a\n");
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "dup"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "dup"}),
     )
     .await;
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 3, "message": "gap"}),
+        json!({"workbenchId": "wb_1", "seq": 3, "lastReceived": 0, "message": "gap"}),
     )
     .await;
     assert_eq!(conn.try_recv_json(Duration::from_secs(3)).await, None);
@@ -818,7 +818,7 @@ async fn nothing_flows_before_attach_and_an_out_of_order_message_closes_the_conn
     assert_eq!(answer["result"], json!({"lastReceived": 1}));
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 2, "message": "b"}),
+        json!({"workbenchId": "wb_1", "seq": 2, "lastReceived": 0, "message": "b"}),
     )
     .await;
     assert_eq!(run.docker.heard(0).await, "b\n");
@@ -840,7 +840,7 @@ async fn the_agent_outlives_the_connection_and_attach_replays_what_was_missed() 
     client_message(&mut conn).await;
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "up"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "up"}),
     )
     .await;
     assert_eq!(run.docker.heard(0).await, "up\n");
@@ -1128,7 +1128,7 @@ async fn a_message_sent_right_after_the_attach_reply_is_delivered() {
     assert!(answer["result"].is_object());
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "m1"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "m1"}),
     )
     .await;
     assert_eq!(run.docker.heard(0).await, "m1\n");
@@ -1153,7 +1153,7 @@ async fn a_message_with_a_newline_is_one_line_for_the_agent() {
     conn.call("agent/attach", attach_params(0)).await;
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"a\":\n1}"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "{\"a\":\n1}"}),
     )
     .await;
     assert_eq!(run.docker.heard(0).await, "{\"a\": 1}\n");
@@ -1167,12 +1167,12 @@ async fn a_message_for_a_workbench_without_an_agent_is_ignored() {
     ready_workbench(&mut conn).await;
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "x"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "x"}),
     )
     .await;
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_none", "seq": 1, "message": "x"}),
+        json!({"workbenchId": "wb_none", "seq": 1, "lastReceived": 0, "message": "x"}),
     )
     .await;
     let answer = conn.call("offers/list", json!(null)).await;
@@ -1289,7 +1289,7 @@ async fn an_agent_whose_stdin_breaks_is_ended_and_removed() {
     run.docker.break_stdin(0);
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "x"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "x"}),
     )
     .await;
     assert_agent_lost(&run, &mut conn).await;
@@ -1334,7 +1334,7 @@ async fn stopping_an_agent_restarts_the_container_and_keeps_the_workbench() {
     assert_eq!(client_message(&mut conn).await, (1, "{\"b\":2}".into()));
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"hi\":1}"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "{\"hi\":1}"}),
     )
     .await;
     assert_eq!(run.docker.heard(1).await, "{\"hi\":1}\n");
@@ -1355,4 +1355,78 @@ async fn stopping_a_workbench_without_an_agent_succeeds_and_an_unknown_one_fails
         .await;
     assert_eq!(answer["result"], json!({}));
     assert!(run.docker.restarts.lock().unwrap().is_empty());
+}
+
+async fn say_and_read(run: &Running, conn: &mut server::Conn, lines: &str, count: usize) {
+    run.docker.say(0, lines);
+    for _ in 0..count {
+        client_message(conn).await;
+    }
+}
+
+#[tokio::test]
+async fn client_messages_carry_how_many_agent_messages_the_provider_received() {
+    let run = start("confirm-out", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    run.docker.say(0, "a\n");
+    assert_eq!(conn.recv_json().await["params"]["lastReceived"], 0);
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "up"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "up\n");
+    run.docker.say(0, "b\n");
+    let m = conn.recv_json().await;
+    assert_eq!(m["params"]["seq"], 2);
+    assert_eq!(m["params"]["lastReceived"], 1);
+}
+
+#[tokio::test]
+async fn an_agent_message_confirms_what_the_provider_may_stop_keeping() {
+    let run = start("confirm-in", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call("agent/attach", attach_params(0)).await;
+    say_and_read(&run, &mut conn, "m1\nm2\nm3\n", 3).await;
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 99, "message": "x"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "x\n");
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 2, "lastReceived": 2, "message": "y"}),
+    )
+    .await;
+    assert_eq!(run.docker.heard(0).await, "y\n");
+    conn.notify(
+        "agent/message",
+        json!({"workbenchId": "wb_1", "seq": 3, "message": "no confirmation"}),
+    )
+    .await;
+    conn.drop_hard().await;
+
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn.call("agent/attach", attach_params(0)).await;
+    assert_eq!(answer["error"]["code"], -32006);
+    let answer = conn.call("agent/attach", attach_params(2)).await;
+    assert_eq!(answer["result"], json!({"lastReceived": 2}));
+    assert_eq!(client_message(&mut conn).await, (3, "m3".into()));
 }

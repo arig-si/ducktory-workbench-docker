@@ -52,7 +52,7 @@ async fn the_ducktory_agent_runs_beside_the_provider_with_its_settings_and_the_c
 
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"hi\":1}"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "{\"hi\":1}"}),
     )
     .await;
     assert_eq!(client_message(&mut conn).await, (2, "{\"hi\":1}".into()));

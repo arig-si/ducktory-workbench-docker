@@ -121,7 +121,7 @@ impl Acp {
         self.conn
             .notify(
                 "agent/message",
-                json!({"workbenchId": "wb_1", "seq": self.sent, "message": value.to_string()}),
+                json!({"workbenchId": "wb_1", "seq": self.sent, "lastReceived": self.received, "message": value.to_string()}),
             )
             .await;
     }
