@@ -121,7 +121,7 @@ async fn a_script_stands_in_for_an_agent_inside_the_container() {
 
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": "{\"hello\":1}"}),
+        json!({"workbenchId": "wb_1", "seq": 1, "message": "{\"hello\":1}"}),
     )
     .await;
     assert_eq!(
@@ -146,7 +146,7 @@ async fn a_script_stands_in_for_an_agent_inside_the_container() {
 
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 2, "lastReceived": 0, "message": "quit"}),
+        json!({"workbenchId": "wb_1", "seq": 2, "message": "quit"}),
     )
     .await;
     let exited = conn.recv_json().await;
@@ -263,7 +263,7 @@ async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
         "params": {"protocolVersion": 1, "clientCapabilities": {}}});
     conn.notify(
         "agent/message",
-        json!({"workbenchId": "wb_1", "seq": 1, "lastReceived": 0, "message": initialize.to_string()}),
+        json!({"workbenchId": "wb_1", "seq": 1, "message": initialize.to_string()}),
     )
     .await;
     let reply = conn.recv_json().await;

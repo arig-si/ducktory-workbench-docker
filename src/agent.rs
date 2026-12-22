@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ pub type Lost = Arc<dyn Fn() + Send + Sync>;
 pub struct Limits {
     pub messages: usize,
     pub bytes: usize,
+    pub ack_interval: Duration,
 }
 
 impl Default for Limits {
@@ -26,6 +28,7 @@ impl Default for Limits {
         Limits {
             messages: 50_000,
             bytes: 128 << 20,
+            ack_interval: Duration::from_secs(1),
         }
     }
 }
@@ -86,6 +89,7 @@ struct State {
     kept: VecDeque<(u64, String)>,
     kept_bytes: usize,
     received: u64,
+    ack_scheduled: bool,
     attached: Option<Out>,
     exit: Option<Option<i64>>,
     closed: bool,
@@ -101,10 +105,10 @@ pub struct Agent {
     stop: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
 }
 
-fn client_message(workbench_id: &str, seq: u64, last_received: u64, message: &str) -> String {
+fn client_message(workbench_id: &str, seq: u64, message: &str) -> String {
     rpc::notification(
         "client/message",
-        json!({"workbenchId": workbench_id, "seq": seq, "lastReceived": last_received, "message": message}),
+        json!({"workbenchId": workbench_id, "seq": seq, "message": message}),
     )
 }
 
@@ -138,6 +142,7 @@ impl Agent {
                 kept: VecDeque::new(),
                 kept_bytes: 0,
                 received: 0,
+                ack_scheduled: false,
                 attached: None,
                 exit: None,
                 closed: false,
@@ -209,7 +214,7 @@ impl Agent {
             return;
         }
         let seq = state.sent + 1;
-        let frame = client_message(&self.workbench_id, seq, state.received, &line);
+        let frame = client_message(&self.workbench_id, seq, &line);
         if frame.len() > MAX_FRAME {
             tracing::error!(workbench = %self.workbench_id, bytes = frame.len(), "dropping an agent message that does not fit in one frame");
             return;
@@ -315,12 +320,7 @@ impl Agent {
             json!({"lastReceived": state.received}),
         ));
         for (seq, line) in &state.kept {
-            let _ = out.send(client_message(
-                &self.workbench_id,
-                *seq,
-                state.received,
-                line,
-            ));
+            let _ = out.send(client_message(&self.workbench_id, *seq, line));
         }
         if let Some(code) = state.exit {
             let _ = out.send(self.exited(code));
@@ -333,10 +333,9 @@ impl Agent {
         self.state.lock().unwrap().attached = None;
     }
 
-    pub fn deliver(&self, params: &Value) -> Delivery {
-        let (Some(seq), Some(confirmed), Some(message)) = (
+    pub fn deliver(self: &Arc<Self>, params: &Value) -> Delivery {
+        let (Some(seq), Some(message)) = (
             params.get("seq").and_then(Value::as_u64),
-            params.get("lastReceived").and_then(Value::as_u64),
             params.get("message").and_then(Value::as_str),
         ) else {
             return Delivery::Ignored;
@@ -350,12 +349,38 @@ impl Agent {
             return Delivery::OutOfOrder;
         }
         state.received = seq;
-        if confirmed <= state.sent {
-            state.drop_through(confirmed);
-        }
         let line = message.replace(['\r', '\n'], " ");
         let _ = self.stdin.send(line);
+        if !state.ack_scheduled {
+            state.ack_scheduled = true;
+            let agent = Arc::downgrade(self);
+            let interval = self.limits.ack_interval;
+            tokio::spawn(async move {
+                tokio::time::sleep(interval).await;
+                if let Some(agent) = agent.upgrade() {
+                    agent.ack();
+                }
+            });
+        }
         Delivery::Delivered
+    }
+
+    fn ack(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.ack_scheduled = false;
+        if let Some(out) = &state.attached {
+            let _ = out.send(rpc::notification(
+                "messages/ack",
+                json!({"workbenchId": self.workbench_id, "lastReceived": state.received}),
+            ));
+        }
+    }
+
+    pub fn confirm(&self, last_received: u64) {
+        let mut state = self.state.lock().unwrap();
+        if last_received <= state.sent {
+            state.drop_through(last_received);
+        }
     }
 
     pub fn close(&self) {
