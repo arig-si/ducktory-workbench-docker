@@ -101,6 +101,21 @@ target/release/ducktory-workbench-docker /etc/matara/workbench-provider.yaml
 
 The configuration path is the only argument; it defaults to `/etc/matara/workbench-provider.yaml`. Logs are JSON on stderr, filtered by `DUCKTORY_LOG` (default `info`).
 
+### In a container
+
+The `Dockerfile` builds an image with the provider and `ducktory-agent`. Mount the Docker socket of the host whose Docker it uses, the configuration and the files the configuration names:
+
+```sh
+docker build -t ducktory-workbench-docker:local .
+docker run -d --restart unless-stopped \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /etc/matara:/etc/matara:ro \
+  -v ducktory-data:/var/lib/ducktory \
+  ducktory-workbench-docker:local
+```
+
+The provider runs as root, to use the socket, which gives it control of the host's Docker. Its working directory is `/var/lib/ducktory`, where the Ducktory Harness keeps its data by default. Workbench containers are started by the host's Docker beside the provider's container, not inside it, so the address Matara gives them for cloning must be reachable from the host's containers.
+
 If the connection drops, the provider connects again, waiting 1 second and then longer after each failed attempt, up to 60 seconds. It reacts to the server's closing codes as the protocol says: it reconnects at once after `4000`, waits five minutes after `4002` (another process uses the same Workbench Provider), keeps trying with the token file's current content after a refused token (`401`, `4003`), and exits with an error after `1003`, `1007`, `1009`, `4001` and `400`, which mean the provider is at fault.
 
 ## Development
