@@ -136,9 +136,10 @@ impl Acp {
 
     async fn answer(&mut self, id: u64) -> Value {
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(60), self.conn.recv_json())
-                .await
-                .expect("the agent answers through the provider");
+            let frame =
+                tokio::time::timeout(Duration::from_secs(60), self.conn.recv_json_without_acks())
+                    .await
+                    .expect("the agent answers through the provider");
             assert_eq!(frame["method"], "client/message", "{frame}");
             self.received = frame["params"]["seq"].as_u64().unwrap();
             let message: Value =

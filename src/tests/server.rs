@@ -171,6 +171,15 @@ impl Conn {
         }
     }
 
+    pub async fn recv_json_without_acks(&mut self) -> Value {
+        loop {
+            let frame = self.recv_json().await;
+            if frame["method"] != "messages/ack" {
+                return frame;
+            }
+        }
+    }
+
     pub async fn recv_json(&mut self) -> Value {
         loop {
             match self.recv().await {

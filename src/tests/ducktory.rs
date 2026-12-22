@@ -104,7 +104,7 @@ async fn an_agent_that_exited_is_replaced_and_what_it_left_in_the_container_is_e
     conn.call("agent/start", start_echo.clone()).await;
     conn.call("agent/attach", attach_params(0)).await;
     run.docker.finish(0, Some(3));
-    let exited = conn.recv_json().await;
+    let exited = conn.recv_json_without_acks().await;
     assert_eq!(exited["method"], "agent/exited");
     assert!(run.docker.restarts.lock().unwrap().is_empty());
 
