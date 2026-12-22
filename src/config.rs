@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::docker::{OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL};
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -11,6 +13,8 @@ pub struct Config {
     pub offers: Vec<Offer>,
     #[serde(default)]
     pub harnesses: Harnesses,
+    #[serde(default)]
+    pub workbenches: Workbenches,
     #[serde(default = "default_kept_messages")]
     pub kept_messages: usize,
     #[serde(default = "default_kept_mebibytes")]
@@ -39,6 +43,15 @@ pub struct Offer {
     pub labels: BTreeMap<String, String>,
     pub capacity: u32,
     pub image: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Workbenches {
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -188,6 +201,17 @@ impl Config {
                     .into(),
             );
         }
+        if self.workbenches.network.as_deref() == Some("") {
+            return Err("workbenches: network is empty".into());
+        }
+        if let Some(label) = [PROVIDER_LABEL, WORKBENCH_LABEL, OFFER_LABEL]
+            .into_iter()
+            .find(|label| self.workbenches.labels.contains_key(*label))
+        {
+            return Err(format!(
+                "workbenches: label {label} is set by the provider itself"
+            ));
+        }
         let mut names = BTreeSet::new();
         for offer in &self.offers {
             if offer.name.is_empty() {
@@ -333,6 +357,27 @@ harnesses:
             c.harnesses.commands["claude-code"].env_file,
             Some(PathBuf::from("/etc/matara/claude.env"))
         );
+    }
+
+    #[test]
+    fn workbenches_take_a_network_and_labels_of_their_own() {
+        let with =
+            |workbenches: &str| Config::parse(&format!("{FULL}workbenches: {workbenches}\n"));
+        let set = with("{ network: n, labels: { a: b } }")
+            .unwrap()
+            .workbenches;
+        assert_eq!(set.network.as_deref(), Some("n"));
+        assert_eq!(set.labels["a"], "b");
+        assert_eq!(
+            Config::parse(FULL).unwrap().workbenches,
+            Workbenches::default()
+        );
+        assert!(with("{ network: '' }").unwrap_err().contains("network"));
+        assert!(with("{ netwrok: n }").unwrap_err().contains("netwrok"));
+        for label in [PROVIDER_LABEL, WORKBENCH_LABEL, OFFER_LABEL] {
+            let error = with(&format!("{{ labels: {{ {label}: x }} }}")).unwrap_err();
+            assert!(error.contains(label), "{error}");
+        }
     }
 
     #[test]
