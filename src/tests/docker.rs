@@ -219,16 +219,81 @@ async fn a_restarted_provider_leaves_no_old_agent_process_in_the_container() {
     task.abort();
 }
 
-#[tokio::test]
-#[ignore = "needs Docker and builds the Claude Code image"]
-async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
-    const TAG: &str = "ducktory-workbench-claude-code:test";
+const CLAUDE_CODE_TAG: &str = "ducktory-workbench-claude-code:test";
+
+fn build_claude_code_image() {
     let built = std::process::Command::new("docker")
-        .args(["build", "--quiet", "-t", TAG, "images/claude-code"])
+        .args([
+            "build",
+            "--quiet",
+            "-t",
+            CLAUDE_CODE_TAG,
+            "images/claude-code",
+        ])
         .status()
         .unwrap();
     assert!(built.success());
+}
 
+#[tokio::test]
+#[ignore = "needs Docker and builds the Claude Code image"]
+async fn a_tool_put_in_local_bin_is_found_by_name_by_commands_and_agents() {
+    build_claude_code_image();
+    let provider_id = format!("wprv_testpath{}", std::process::id());
+    let engine = Arc::new(Engine::connect().unwrap());
+    let _cleanup = Cleanup(engine.clone(), provider_id.clone());
+    let (server, task, _dir) = super::launch_on(
+        super::server::Server::start().await,
+        None,
+        super::timing(),
+        "real-path",
+        "t",
+        engine.clone(),
+        crate::agent::Limits::default(),
+        "[installed-tool]",
+        CLAUDE_CODE_TAG,
+    )
+    .await;
+    let mut conn = server.accept().await;
+    conn.initialize_as(&provider_id).await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    let w = changed(&mut conn).await;
+    assert_eq!(w["state"], "ready", "{w}");
+
+    let exec = |command: serde_json::Value, stdin: &str| json!({"workbenchId": "wb_1", "command": command, "stdin": stdin, "timeoutMs": 20_000});
+    let install = "set -e\nmkdir -p ~/.local/bin\nprintf '#!/bin/sh\\necho found\\n' > ~/.local/bin/installed-tool\nchmod +x ~/.local/bin/installed-tool\n";
+    let answer = conn
+        .call("workbench/exec", exec(json!(["sh", "-s"]), install))
+        .await;
+    assert_eq!(answer["result"]["exitCode"], 0, "{answer}");
+    let answer = conn
+        .call("workbench/exec", exec(json!(["installed-tool"]), ""))
+        .await;
+    assert_eq!(answer["result"]["stdout"], "found\n", "{answer}");
+
+    conn.call(
+        "agent/start",
+        json!({"workbenchId": "wb_1", "harness": "echo"}),
+    )
+    .await;
+    conn.call(
+        "agent/attach",
+        json!({"workbenchId": "wb_1", "lastReceived": 0}),
+    )
+    .await;
+    let said = conn.recv_json_without_acks().await;
+    assert_eq!(said["params"]["message"], "found", "{said}");
+
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    task.abort();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and builds the Claude Code image"]
+async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
+    build_claude_code_image();
     let provider_id = format!("wprv_testclaude{}", std::process::id());
     let engine = Arc::new(Engine::connect().unwrap());
     let _cleanup = Cleanup(engine.clone(), provider_id.clone());
@@ -241,7 +306,7 @@ async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
         engine.clone(),
         crate::agent::Limits::default(),
         "[/opt/matara/bin/claude-agent-acp]",
-        TAG,
+        CLAUDE_CODE_TAG,
     )
     .await;
     let mut conn = server.accept().await;
