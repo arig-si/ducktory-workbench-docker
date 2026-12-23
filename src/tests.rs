@@ -692,6 +692,7 @@ async fn a_command_runs_in_the_workbenchs_container_and_its_end_is_the_answer() 
         exit_code: 3,
         stdout,
         stderr: Default::default(),
+        unread: false,
     });
     let answer = conn
         .call(
@@ -747,6 +748,19 @@ async fn exec_refuses_unfit_params_and_an_unknown_workbench() {
         )
         .await;
     assert_eq!(answer["error"]["code"], -32004);
+    assert!(run.docker.runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_command_in_a_workbench_that_is_not_ready_is_an_internal_error() {
+    let run = start("exec-not-ready", "t").await;
+    *run.docker.fail_with.lock().unwrap() = Some("no such image".into());
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    let answer = conn.call("workbench/exec", exec_params(json!({}))).await;
+    assert_eq!(answer["error"]["code"], -32603, "{answer}");
     assert!(run.docker.runs.lock().unwrap().is_empty());
 }
 

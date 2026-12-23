@@ -60,6 +60,7 @@ pub enum Ran {
         exit_code: i64,
         stdout: Tail,
         stderr: Tail,
+        unread: bool,
     },
     TimedOut,
 }

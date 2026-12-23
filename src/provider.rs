@@ -572,7 +572,10 @@ impl Provider {
                 exit_code,
                 stdout,
                 stderr,
-            } => Ok(command::result(request_id, exit_code, stdout, stderr)),
+                unread,
+            } => Ok(command::result(
+                request_id, exit_code, stdout, stderr, unread,
+            )),
         }
     }
 

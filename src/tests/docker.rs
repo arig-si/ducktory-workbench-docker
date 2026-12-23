@@ -363,13 +363,44 @@ async fn stopping_an_agent_ends_its_process_and_keeps_the_files_it_wrote() {
     task.abort();
 }
 
+const NON_ROOT_IMAGE: &str = "ducktory-test-non-root";
+const NON_ROOT_DOCKERFILE: &str = "FROM alpine:3\nRUN adduser -D agent && mkdir /workspace && chown agent /workspace\nUSER agent\nWORKDIR /workspace\n";
+
+fn build_non_root_image() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut build = Command::new("docker")
+        .args(["build", "--quiet", "--tag", NON_ROOT_IMAGE, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = build.stdin.take().unwrap();
+    stdin.write_all(NON_ROOT_DOCKERFILE.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(build.wait().unwrap().success());
+}
+
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn a_command_runs_in_the_container_until_it_ends_or_times_out() {
+async fn a_command_runs_as_the_images_user_until_it_ends_or_times_out() {
+    build_non_root_image();
     let provider_id = format!("wprv_testexec{}", std::process::id());
     let engine = Arc::new(Engine::connect().unwrap());
     let _cleanup = Cleanup(engine.clone(), provider_id.clone());
-    let (server, task, _dir) = launch("real-exec", "t", engine.clone()).await;
+    let (server, task, _dir) = super::launch_on(
+        super::server::Server::start().await,
+        None,
+        super::timing(),
+        "real-exec",
+        "t",
+        engine.clone(),
+        crate::agent::Limits::default(),
+        "[/bin/agent]",
+        NON_ROOT_IMAGE,
+    )
+    .await;
     let mut conn = server.accept().await;
     conn.initialize_as(&provider_id).await;
     conn.call("workbench/create", create_params("wb_1", "general"))
@@ -387,12 +418,12 @@ async fn a_command_runs_in_the_container_until_it_ends_or_times_out() {
 
     let answer = exec(
         &["sh", "-s"],
-        json!({"stdin": "echo \"$A\"; pwd; echo \"$HOME\"; echo oops >&2; exit 7\n", "env": {"A": "from env"}}),
+        json!({"stdin": "echo \"$A\"; id -un; pwd; echo \"$HOME\"; echo oops >&2; exit 7\n", "env": {"A": "from env"}}),
     )
     .await;
     assert_eq!(
         answer["result"],
-        json!({"exitCode": 7, "stdout": "from env\n/\n/root\n", "stderr": "oops\n", "truncated": false}),
+        json!({"exitCode": 7, "stdout": "from env\nagent\n/workspace\n/home/agent\n", "stderr": "oops\n", "truncated": false}),
         "{answer}"
     );
 
@@ -403,6 +434,13 @@ async fn a_command_runs_in_the_container_until_it_ends_or_times_out() {
 
     let answer = exec(&["sh", "-c", "sleep 60 & echo started"], json!({})).await;
     assert_eq!(answer["result"]["stdout"], "started\n", "{answer}");
+    let answer = exec(
+        &["sh", "-c", "(sleep 1; echo late) & echo early"],
+        json!({}),
+    )
+    .await;
+    assert_eq!(answer["result"]["stdout"], "early\nlate\n", "{answer}");
+    assert_eq!(answer["result"]["truncated"], false, "{answer}");
     let answer = exec(&["sh", "-c", "exec >&- 2>&-; sleep 1; exit 4"], json!({})).await;
     assert_eq!(answer["result"]["exitCode"], 4, "{answer}");
 
