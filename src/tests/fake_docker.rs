@@ -10,8 +10,8 @@ use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::docker::{
-    ContainerSpec, Docker, ExecSpec, Exit, Found, OFFER_LABEL, PROVIDER_LABEL, Process,
-    WORKBENCH_LABEL,
+    ContainerSpec, Docker, ExecSpec, Exit, Found, OFFER_LABEL, PROVIDER_LABEL, Process, Ran,
+    RunSpec, WORKBENCH_LABEL,
 };
 
 pub struct FakeProcess {
@@ -30,6 +30,8 @@ pub struct FakeDocker {
     pub processes: Mutex<Vec<FakeProcess>>,
     pub restarts: Mutex<Vec<String>>,
     pub restart_fails: Mutex<Option<String>>,
+    pub runs: Mutex<Vec<RunSpec>>,
+    pub ran: Mutex<Option<Ran>>,
 }
 
 impl FakeDocker {
@@ -200,5 +202,16 @@ impl Docker for FakeDocker {
             exit: Box::pin(async move { exit_rx.await.unwrap_or(Exit::Gone(None)) }),
             stop: None,
         })
+    }
+
+    async fn run(&self, spec: &RunSpec) -> Result<Ran, String> {
+        self.runs.lock().unwrap().push(spec.clone());
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        self.ran
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("nothing to run".into())
     }
 }

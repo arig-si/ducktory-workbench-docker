@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 
 use crate::agent::Limits;
 use crate::config::Config;
-use crate::docker::Docker;
+use crate::docker::{Docker, Ran};
 use crate::provider::Provider;
 use crate::socket::{self, Timing};
 use fake_docker::FakeDocker;
@@ -669,6 +669,118 @@ async fn workbenches_outlive_a_dropped_connection() {
     conn.initialize().await;
     let listed = conn.call("workbench/list", json!(null)).await;
     assert_eq!(listed["result"]["workbenches"], json!([w]));
+}
+
+fn exec_params(extra: serde_json::Value) -> serde_json::Value {
+    let mut params = json!({"workbenchId": "wb_1", "command": ["sh", "-s"], "timeoutMs": 1000});
+    for (name, value) in extra.as_object().unwrap() {
+        params[name] = value.clone();
+    }
+    params
+}
+
+#[tokio::test]
+async fn a_command_runs_in_the_workbenchs_container_and_its_end_is_the_answer() {
+    let run = start("exec", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    let mut stdout = crate::command::Tail::default();
+    stdout.push(b"out");
+    *run.docker.ran.lock().unwrap() = Some(Ran::Exited {
+        exit_code: 3,
+        stdout,
+        stderr: Default::default(),
+        unread: false,
+    });
+    let answer = conn
+        .call(
+            "workbench/exec",
+            exec_params(json!({"stdin": "echo\n", "env": {"A": "1=2"}})),
+        )
+        .await;
+    assert_eq!(
+        answer["result"],
+        json!({"exitCode": 3, "stdout": "out", "stderr": "", "truncated": false})
+    );
+    let spec = run.docker.runs.lock().unwrap()[0].clone();
+    assert_eq!(spec.command, ["sh", "-s"]);
+    assert_eq!(spec.stdin.as_deref(), Some(&b"echo\n"[..]));
+    assert_eq!(spec.env, ["A=1=2"]);
+    assert_eq!(spec.within, Duration::from_secs(1));
+
+    *run.docker.ran.lock().unwrap() = Some(Ran::TimedOut);
+    let answer = conn.call("workbench/exec", exec_params(json!({}))).await;
+    assert_eq!(
+        answer["error"],
+        json!({"code": -32007, "message": "Command timed out"})
+    );
+}
+
+#[tokio::test]
+async fn exec_refuses_unfit_params_and_an_unknown_workbench() {
+    let run = start("exec-refused", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    for extra in [
+        json!({"command": []}),
+        json!({"command": "ls"}),
+        json!({"command": ["ls", 1]}),
+        json!({"stdin": 1}),
+        json!({"env": {"A": 1}}),
+        json!({"env": {"A=B": "1"}}),
+        json!({"timeoutMs": 0}),
+        json!({"timeoutMs": 3_600_001}),
+        json!({"timeoutMs": null}),
+    ] {
+        let answer = conn
+            .call("workbench/exec", exec_params(extra.clone()))
+            .await;
+        assert_eq!(answer["error"]["code"], -32602, "{extra}");
+    }
+    let answer = conn
+        .call(
+            "workbench/exec",
+            exec_params(json!({"workbenchId": "nope"})),
+        )
+        .await;
+    assert_eq!(answer["error"]["code"], -32004);
+    assert!(run.docker.runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_command_in_a_workbench_that_is_not_ready_is_an_internal_error() {
+    let run = start("exec-not-ready", "t").await;
+    *run.docker.fail_with.lock().unwrap() = Some("no such image".into());
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    let answer = conn.call("workbench/exec", exec_params(json!({}))).await;
+    assert_eq!(answer["error"]["code"], -32603, "{answer}");
+    assert!(run.docker.runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn destroying_a_workbench_makes_its_running_command_unknown() {
+    let run = start("exec-destroyed", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    *run.docker.delay.lock().unwrap() = Duration::from_millis(300);
+    conn.send_request(900, "workbench/exec", exec_params(json!({})))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    conn.send_request(901, "workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    assert_eq!(conn.recv_json().await["id"], 901);
+    let answer = conn.recv_json().await;
+    assert_eq!(answer["id"], 900);
+    assert_eq!(answer["error"]["code"], -32004);
 }
 
 async fn ready_workbench(conn: &mut server::Conn) {

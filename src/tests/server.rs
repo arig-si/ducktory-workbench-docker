@@ -226,6 +226,11 @@ impl Conn {
         }
     }
 
+    pub async fn send_request(&mut self, id: i64, method: &str, params: Value) {
+        self.send_json(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+    }
+
     pub async fn notify(&mut self, method: &str, params: Value) {
         self.send_json(json!({"jsonrpc": "2.0", "method": method, "params": params}))
             .await;

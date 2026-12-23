@@ -3,19 +3,21 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, Delivery, Limits};
+use crate::command;
 use crate::config::{Config, Ducktory, Harnesses, Offer, Workbenches, read_env_file};
 use crate::docker::{
-    ContainerSpec, Docker, ExecSpec, OFFER_LABEL, PROVIDER_LABEL, WORKBENCH_LABEL,
+    ContainerSpec, Docker, ExecSpec, OFFER_LABEL, PROVIDER_LABEL, Ran, RunSpec, WORKBENCH_LABEL,
 };
 use crate::local;
 use crate::rpc::{
-    self, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError, UNKNOWN_AGENT,
-    UNKNOWN_OFFER, UNKNOWN_WORKBENCH, UNSUPPORTED_HARNESS,
+    self, COMMAND_TIMED_OUT, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError,
+    UNKNOWN_AGENT, UNKNOWN_OFFER, UNKNOWN_WORKBENCH, UNSUPPORTED_HARNESS,
 };
 
 pub type Out = UnboundedSender<String>;
@@ -91,6 +93,8 @@ struct Inner {
     locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
+const MAX_TIMEOUT_MILLISECONDS: u64 = 3_600_000;
+
 pub struct Provider {
     offers: Vec<Offer>,
     harnesses: Harnesses,
@@ -164,6 +168,50 @@ fn string_param(params: &Value, name: &str) -> Result<String, RpcError> {
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
         _ => Err(RpcError::new(INVALID_PARAMS)),
     }
+}
+
+fn run_spec(params: &Value, container_id: String) -> Result<RunSpec, RpcError> {
+    let invalid = || RpcError::new(INVALID_PARAMS);
+    let command: Vec<String> = params
+        .get("command")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|part| part.as_str().map(str::to_string).ok_or_else(invalid))
+        .collect::<Result<_, _>>()?;
+    if command.is_empty() {
+        return Err(invalid());
+    }
+    let stdin = match params.get("stdin") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone().into_bytes()),
+        Some(_) => return Err(invalid()),
+    };
+    let env = match params.get("env") {
+        None => Vec::new(),
+        Some(Value::Object(variables)) => variables
+            .iter()
+            .map(|(name, value)| match value.as_str() {
+                Some(value) if !name.is_empty() && !name.contains('=') => {
+                    Ok(format!("{name}={value}"))
+                }
+                _ => Err(invalid()),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(invalid()),
+    };
+    let timeout = params
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .filter(|ms| (1..=MAX_TIMEOUT_MILLISECONDS).contains(ms))
+        .ok_or_else(invalid)?;
+    Ok(RunSpec {
+        container_id,
+        command,
+        stdin,
+        env,
+        within: Duration::from_millis(timeout),
+    })
 }
 
 impl Provider {
@@ -348,6 +396,7 @@ impl Provider {
             "workbench/list" => self.list().await.into(),
             "workbench/create" => self.create(params).await,
             "workbench/destroy" => self.destroy(params).await.into(),
+            "workbench/exec" => self.run_command(&request.id, params).await.into(),
             "agent/start" => self.start_agent(params).await.into(),
             "agent/stop" => self.stop_agent(params).await.into(),
             "agent/attach" => self.attach(request, out).await,
@@ -497,22 +546,48 @@ impl Provider {
         Ok(json!({}))
     }
 
+    fn ready_container(&self, id: &str) -> Result<String, RpcError> {
+        let inner = self.inner.lock().unwrap();
+        let workbench = inner
+            .workbenches
+            .get(id)
+            .ok_or(RpcError::new(UNKNOWN_WORKBENCH))?;
+        match (&workbench.state, &workbench.container) {
+            (State::Ready, Some(container)) => Ok(container.clone()),
+            _ => Err(RpcError::internal("The Workbench is not ready")),
+        }
+    }
+
+    async fn run_command(&self, request_id: &Value, params: &Value) -> Result<Value, RpcError> {
+        let id = string_param(params, "workbenchId")?;
+        self.sync(false).await?;
+        let spec = run_spec(params, self.ready_container(&id)?)?;
+        let outcome = self.docker.run(&spec).await;
+        if !self.inner.lock().unwrap().workbenches.contains_key(&id) {
+            return Err(RpcError::new(UNKNOWN_WORKBENCH));
+        }
+        match outcome.map_err(RpcError::internal)? {
+            Ran::TimedOut => Err(RpcError::new(COMMAND_TIMED_OUT)),
+            Ran::Exited {
+                exit_code,
+                stdout,
+                stderr,
+                unread,
+            } => Ok(command::result(
+                request_id, exit_code, stdout, stderr, unread,
+            )),
+        }
+    }
+
     async fn start_agent(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "workbenchId")?;
         let harness_name = string_param(params, "harness")?;
         self.sync(false).await?;
         let lock = self.lock_for(&id);
         let _exclusive = lock.lock().await;
+        let container = self.ready_container(&id)?;
         let (container, exited) = {
             let mut inner = self.inner.lock().unwrap();
-            let workbench = inner
-                .workbenches
-                .get(&id)
-                .ok_or(RpcError::new(UNKNOWN_WORKBENCH))?;
-            let container = match (&workbench.state, &workbench.container) {
-                (State::Ready, Some(container)) => container.clone(),
-                _ => return Err(RpcError::internal("The Workbench is not ready")),
-            };
             match inner.agents.get(&id) {
                 Some(agent) if !agent.has_exited() => return Ok(json!({})),
                 Some(_) => (container, inner.agents.remove(&id)),
