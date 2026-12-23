@@ -362,3 +362,63 @@ async fn stopping_an_agent_ends_its_process_and_keeps_the_files_it_wrote() {
         .await;
     task.abort();
 }
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_command_runs_in_the_container_until_it_ends_or_times_out() {
+    let provider_id = format!("wprv_testexec{}", std::process::id());
+    let engine = Arc::new(Engine::connect().unwrap());
+    let _cleanup = Cleanup(engine.clone(), provider_id.clone());
+    let (server, task, _dir) = launch("real-exec", "t", engine.clone()).await;
+    let mut conn = server.accept().await;
+    conn.initialize_as(&provider_id).await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    let w = changed(&mut conn).await;
+    assert_eq!(w["state"], "ready", "{w}");
+
+    let mut exec = async |command: &[&str], extra: serde_json::Value| {
+        let mut params = json!({"workbenchId": "wb_1", "command": command, "timeoutMs": 20_000});
+        for (name, value) in extra.as_object().unwrap() {
+            params[name] = value.clone();
+        }
+        conn.call("workbench/exec", params).await
+    };
+
+    let answer = exec(
+        &["sh", "-s"],
+        json!({"stdin": "echo \"$A\"; pwd; echo \"$HOME\"; echo oops >&2; exit 7\n", "env": {"A": "from env"}}),
+    )
+    .await;
+    assert_eq!(
+        answer["result"],
+        json!({"exitCode": 7, "stdout": "from env\n/\n/root\n", "stderr": "oops\n", "truncated": false}),
+        "{answer}"
+    );
+
+    let answer = exec(&["cat"], json!({})).await;
+    assert_eq!(answer["result"]["exitCode"], 0, "{answer}");
+    let answer = exec(&["wc", "-c"], json!({"stdin": "x".repeat(3_000_000)})).await;
+    assert_eq!(answer["result"]["stdout"], "3000000\n", "{answer}");
+
+    let answer = exec(&["sh", "-c", "sleep 60 & echo started"], json!({})).await;
+    assert_eq!(answer["result"]["stdout"], "started\n", "{answer}");
+    let answer = exec(&["sh", "-c", "exec >&- 2>&-; sleep 1; exit 4"], json!({})).await;
+    assert_eq!(answer["result"]["exitCode"], 4, "{answer}");
+
+    let answer = exec(
+        &["sh", "-c", "sleep 31 & sleep 32"],
+        json!({"timeoutMs": 500}),
+    )
+    .await;
+    assert_eq!(answer["error"]["code"], -32007, "{answer}");
+    let answer = exec(&["sh", "-c", "ps | grep -c '[s]leep 3'"], json!({})).await;
+    assert_eq!(answer["result"]["stdout"], "0\n", "{answer}");
+
+    let answer = exec(&["no-such-command"], json!({})).await;
+    assert_eq!(answer["result"]["exitCode"], 127, "{answer}");
+
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    task.abort();
+}

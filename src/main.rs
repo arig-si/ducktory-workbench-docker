@@ -1,4 +1,5 @@
 mod agent;
+mod command;
 mod config;
 mod docker;
 mod local;
@@ -40,11 +41,16 @@ pub(crate) fn log_filter(spec: Option<&str>) -> EnvFilter {
     let filter = spec
         .and_then(|spec| EnvFilter::try_new(spec).ok())
         .unwrap_or_else(|| EnvFilter::new("info"));
-    ["tungstenite", "tokio_tungstenite"]
-        .iter()
-        .fold(filter, |filter, target| {
-            filter.add_directive(format!("{target}=info").parse().expect("a directive"))
-        })
+    [
+        "tungstenite",
+        "tokio_tungstenite",
+        "bollard",
+        "bollard::docker",
+    ]
+    .iter()
+    .fold(filter, |filter, target| {
+        filter.add_directive(format!("{target}=info").parse().expect("a directive"))
+    })
 }
 
 #[tokio::main]

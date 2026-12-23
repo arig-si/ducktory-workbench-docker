@@ -11,6 +11,7 @@ pub const UNSUPPORTED_HARNESS: i64 = -32003;
 pub const UNKNOWN_WORKBENCH: i64 = -32004;
 pub const UNKNOWN_AGENT: i64 = -32005;
 pub const MESSAGES_GONE: i64 = -32006;
+pub const COMMAND_TIMED_OUT: i64 = -32007;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcError {
@@ -54,6 +55,7 @@ impl RpcError {
             UNKNOWN_WORKBENCH => "Unknown Workbench",
             UNKNOWN_AGENT => "Unknown agent",
             MESSAGES_GONE => "Messages gone",
+            COMMAND_TIMED_OUT => "Command timed out",
             _ => "Internal error",
         };
         RpcError {

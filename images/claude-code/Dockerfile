@@ -3,7 +3,7 @@ FROM node:22-bookworm-slim
 ARG CLAUDE_AGENT_ACP_VERSION=0.109.1
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates openssh-client \
+ && apt-get install -y --no-install-recommends git ca-certificates curl openssh-client \
  && rm -rf /var/lib/apt/lists/*
 
 RUN npm install --global --omit=dev "@agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION}" \

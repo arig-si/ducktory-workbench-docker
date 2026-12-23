@@ -17,6 +17,8 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use tokio::io::AsyncWrite;
 
+use crate::command::{self, Tail};
+
 pub const PROVIDER_LABEL: &str = "si.arig.ducktory.workbench-provider";
 pub const WORKBENCH_LABEL: &str = "si.arig.ducktory.workbench-id";
 pub const OFFER_LABEL: &str = "si.arig.ducktory.offer";
@@ -43,6 +45,25 @@ pub struct ExecSpec {
     pub env: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunSpec {
+    pub container_id: String,
+    pub command: Vec<String>,
+    pub stdin: Option<Vec<u8>>,
+    pub env: Vec<String>,
+    pub within: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ran {
+    Exited {
+        exit_code: i64,
+        stdout: Tail,
+        stderr: Tail,
+    },
+    TimedOut,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Exit {
     Gone(Option<i64>),
@@ -63,6 +84,7 @@ pub trait Docker: Send + Sync {
     async fn remove(&self, container_id: &str) -> Result<(), String>;
     async fn restart(&self, container_id: &str) -> Result<(), String>;
     async fn exec(&self, spec: &ExecSpec) -> Result<Process, String>;
+    async fn run(&self, spec: &RunSpec) -> Result<Ran, String>;
 }
 
 const MAX_FRAME: usize = 16 << 20;
@@ -102,7 +124,7 @@ impl Engine {
     }
 }
 
-fn describe(error: BollardError) -> String {
+pub(crate) fn describe(error: BollardError) -> String {
     match error {
         BollardError::DockerStreamError { error } => error,
         BollardError::DockerResponseServerError { message, .. } => message,
@@ -253,5 +275,9 @@ impl Docker for Engine {
             exit,
             stop: None,
         })
+    }
+
+    async fn run(&self, spec: &RunSpec) -> Result<Ran, String> {
+        command::run(&self.docker, spec).await
     }
 }
