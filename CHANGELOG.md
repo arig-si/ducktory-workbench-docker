@@ -6,6 +6,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Added
 
+- `workbench/exec` runs a command in a ready Workbench as the agent's user and returns its exit code, stdout and stderr. The Claude Code Workbench image includes `curl`. (#20)
 - `workbenches.network` puts every Workbench container on a Docker network, and `workbenches.labels` adds labels to it. (#19)
 - A `Dockerfile` builds an image with the provider and `ducktory-agent`, run with the host's Docker socket mounted. (#18)
 - The provider reads its configuration file, connects to Matara with its token, initializes, answers `offers/list` and keeps the connection alive. After a drop it connects again, waiting longer after each failed attempt, as the closing code says. (#2)
