@@ -15,4 +15,5 @@ RUN mkdir -p /workspace && chown node:node /workspace
 
 USER node
 ENV HOME=/home/node
+ENV PATH="/home/node/.local/bin:${PATH}"
 WORKDIR /workspace

@@ -6,6 +6,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Added
 
+- The Claude Code Workbench image has the agent user's `~/.local/bin` first on `PATH`, for the agent and for `workbench/exec`. (#21)
 - `workbench/exec` runs a command in a ready Workbench as the agent's user and returns its exit code, stdout and stderr. The Claude Code Workbench image includes `curl`. (#20)
 - `workbenches.network` puts every Workbench container on a Docker network, and `workbenches.labels` adds labels to it. (#19)
 - A `Dockerfile` builds an image with the provider and `ducktory-agent`, run with the host's Docker socket mounted. (#18)
