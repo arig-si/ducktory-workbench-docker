@@ -10,9 +10,10 @@ use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::docker::{
-    ContainerSpec, Docker, ExecSpec, Exit, Found, OFFER_LABEL, PROVIDER_LABEL, Process, Ran,
-    RunSpec, WORKBENCH_LABEL,
+    ContainerSpec, Docker, ExecSpec, Exit, FileSpec, Found, OFFER_LABEL, PROVIDER_LABEL, Process,
+    Ran, RunSpec, WORKBENCH_LABEL,
 };
+use crate::file::Body;
 
 pub struct FakeProcess {
     stdout: Option<mpsc::UnboundedSender<Result<Vec<u8>, String>>>,
@@ -32,6 +33,7 @@ pub struct FakeDocker {
     pub restart_fails: Mutex<Option<String>>,
     pub runs: Mutex<Vec<RunSpec>>,
     pub ran: Mutex<Option<Ran>>,
+    pub files: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl FakeDocker {
@@ -213,5 +215,14 @@ impl Docker for FakeDocker {
             .unwrap()
             .clone()
             .ok_or("nothing to run".into())
+    }
+
+    async fn write_file(&self, spec: &FileSpec, mut body: Body) -> Result<(), String> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            bytes.extend(chunk?);
+        }
+        self.files.lock().unwrap().push((spec.path.clone(), bytes));
+        Ok(())
     }
 }

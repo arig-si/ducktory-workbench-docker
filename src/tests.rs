@@ -123,6 +123,17 @@ async fn launch_with(
     .await
 }
 
+fn http_client(tls: Option<&rustls::ClientConfig>) -> reqwest::Client {
+    crate::choose_tls_provider();
+    match tls {
+        Some(tls) => reqwest::Client::builder()
+            .tls_backend_preconfigured(tls.clone())
+            .build()
+            .unwrap(),
+        None => reqwest::Client::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn launch_on(
     server: Server,
@@ -156,7 +167,8 @@ async fn launch_on(
         dir.0.join("sessions").display()
     ))
     .unwrap();
-    let provider: Arc<Provider> = Provider::with_limits(&config, docker, stub, limits);
+    let provider: Arc<Provider> =
+        Provider::with_limits(&config, docker, stub, http_client(tls.as_deref()), limits);
     let task = tokio::spawn(socket::run(
         provider,
         socket::Settings {
@@ -414,7 +426,7 @@ async fn a_workbench_joins_the_configured_network_and_carries_the_configured_lab
     ))
     .unwrap();
     let docker = Arc::new(FakeDocker::default());
-    let provider = Provider::new(&config, docker.clone(), "unused".into());
+    let provider = Provider::new(&config, docker.clone(), "unused".into(), http_client(None));
     let task = tokio::spawn(socket::run(
         provider,
         socket::Settings {
@@ -780,6 +792,131 @@ async fn destroying_a_workbench_makes_its_running_command_unknown() {
     assert_eq!(conn.recv_json().await["id"], 901);
     let answer = conn.recv_json().await;
     assert_eq!(answer["id"], 900);
+    assert_eq!(answer["error"]["code"], -32004);
+}
+
+async fn start_with_files(
+    name: &str,
+    docker: Arc<dyn Docker>,
+    image: &str,
+) -> (
+    Server,
+    Server,
+    JoinHandle<Result<(), String>>,
+    tempfile_dir::Dir,
+) {
+    let (files, tls) = Server::start_tls().await;
+    let (server, task, dir) = launch_on(
+        Server::start().await,
+        Some(tls),
+        timing(),
+        name,
+        "s3cret",
+        docker,
+        Limits::default(),
+        "[/bin/agent]",
+        image,
+    )
+    .await;
+    (server, files, task, dir)
+}
+
+fn write_params(from: &str) -> serde_json::Value {
+    json!({"workbenchId": "wb_1", "path": "images/cat.png", "from": from, "timeoutMs": 20_000})
+}
+
+fn http_answer(status: &str, length: usize, body: &[u8]) -> Vec<u8> {
+    let head = format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\n\r\n");
+    [head.as_bytes(), body].concat()
+}
+
+#[tokio::test]
+async fn a_file_is_fetched_without_the_token_and_written_in_the_workbench() {
+    let docker = Arc::new(FakeDocker::default());
+    let (server, files, _task, _dir) = start_with_files("file", docker.clone(), "alpine:3").await;
+    let mut conn = server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    let body = [0, 159, 146, 150, 255];
+    let from = files.file_url("/cat.png?signature=abc");
+    let (answer, request) = tokio::join!(
+        conn.call("file/write", write_params(&from)),
+        files.serve(http_answer("200 OK", body.len(), &body))
+    );
+    assert_eq!(answer["result"], json!({}), "{answer}");
+    assert!(
+        request.starts_with("GET /cat.png?signature=abc HTTP/1.1"),
+        "{request}"
+    );
+    assert!(!request.contains("s3cret") && !request.to_lowercase().contains("authorization"));
+    let written = docker.files.lock().unwrap().clone();
+    assert_eq!(written, [("images/cat.png".to_string(), body.to_vec())]);
+}
+
+#[tokio::test]
+async fn a_failed_transfer_says_why_without_the_address() {
+    let docker = Arc::new(FakeDocker::default());
+    let (server, files, _task, _dir) =
+        start_with_files("file-failed", docker.clone(), "alpine:3").await;
+    let mut conn = server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let from = files.file_url("/cat.png?signature=abc");
+
+    let (refused, _) = tokio::join!(
+        conn.call("file/write", write_params(&from)),
+        files.serve(http_answer("403 Forbidden", 0, b""))
+    );
+    assert_eq!(
+        refused["error"],
+        json!({"code": -32008, "message": "Transfer failed", "data": "the address answered 403 Forbidden"})
+    );
+
+    let (cut, _) = tokio::join!(
+        conn.call("file/write", write_params(&from)),
+        files.serve(http_answer("200 OK", 100, b"only this"))
+    );
+    assert_eq!(cut["error"]["code"], -32008, "{cut}");
+    assert!(!cut.to_string().contains("signature"), "{cut}");
+
+    let mut hurried = write_params(&from);
+    hurried["timeoutMs"] = json!(200);
+    let late = conn.call("file/write", hurried).await;
+    assert_eq!(late["error"]["data"], "it took longer than timeoutMs");
+    drop(files);
+    let unreachable = conn.call("file/write", write_params(&from)).await;
+    assert_eq!(unreachable["error"]["code"], -32008, "{unreachable}");
+    assert!(
+        !unreachable.to_string().contains("signature"),
+        "{unreachable}"
+    );
+    assert!(docker.files.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_file_write_refuses_unfit_params_and_an_unknown_workbench() {
+    let run = start("file-refused", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    for (name, value) in [
+        ("path", json!("")),
+        ("path", json!(null)),
+        ("from", json!("http://files.example/cat.png")),
+        ("from", json!("/files/7")),
+        ("from", json!(null)),
+        ("timeoutMs", json!(0)),
+    ] {
+        let mut params = write_params("https://files.example/cat.png");
+        params[name] = value;
+        let answer = conn.call("file/write", params.clone()).await;
+        assert_eq!(answer["error"]["code"], -32602, "{params}");
+    }
+    let mut params = write_params("https://files.example/cat.png");
+    params["workbenchId"] = json!("nope");
+    let answer = conn.call("file/write", params).await;
     assert_eq!(answer["error"]["code"], -32004);
 }
 
@@ -1253,6 +1390,8 @@ fn the_websocket_libraries_never_log_below_info() {
     tracing::subscriber::with_default(subscriber, || {
         tracing::trace!(target: "tungstenite::handshake::client", "authorization: Bearer secret");
         tracing::debug!(target: "tokio_tungstenite", "authorization: Bearer secret");
+        tracing::debug!(target: "reqwest::connect", "https://files.example/?signature=secret");
+        tracing::trace!(target: "hyper_util::client", "https://files.example/?signature=secret");
         tracing::trace!(target: "ducktory_workbench_docker", "kept");
     });
     let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();

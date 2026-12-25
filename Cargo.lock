@@ -715,6 +715,7 @@ dependencies = [
  "bollard",
  "futures-util",
  "rcgen",
+ "reqwest",
  "rustls",
  "rustls-pemfile",
  "serde",

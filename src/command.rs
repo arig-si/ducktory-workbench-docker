@@ -5,6 +5,7 @@ use std::time::Duration;
 use bollard::container::LogOutput;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use futures_util::StreamExt;
+use futures_util::stream::{self, BoxStream};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -39,7 +40,7 @@ impl Tail {
         }
     }
 
-    fn text(mut self) -> (String, bool) {
+    pub fn text(mut self) -> (String, bool) {
         let bytes = self.bytes.make_contiguous();
         let mut start = 0;
         if self.cut {
@@ -145,7 +146,12 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn follow(docker: &bollard::Docker, exec_id: &str, spec: &RunSpec) -> Result<Ran, String> {
+async fn follow(
+    docker: &bollard::Docker,
+    exec_id: &str,
+    spec: &RunSpec,
+    stdin: Option<BoxStream<'static, Vec<u8>>>,
+) -> Result<Ran, String> {
     let start = StartExecOptions {
         detach: false,
         tty: false,
@@ -162,10 +168,13 @@ async fn follow(docker: &bollard::Docker, exec_id: &str, spec: &RunSpec) -> Resu
         return Err("Docker did not attach to the process".into());
     };
     let deadline = Instant::now() + spec.within;
-    let stdin = spec.stdin.clone();
     let _writer = AbortOnDrop(tokio::spawn(async move {
-        if let Some(bytes) = stdin {
-            let _ = input.write_all(&bytes).await;
+        if let Some(mut stdin) = stdin {
+            while let Some(bytes) = stdin.next().await {
+                if input.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
             let _ = input.shutdown().await;
         }
     }));
@@ -215,6 +224,18 @@ async fn follow(docker: &bollard::Docker, exec_id: &str, spec: &RunSpec) -> Resu
 }
 
 pub async fn run(docker: &bollard::Docker, spec: &RunSpec) -> Result<Ran, String> {
+    let stdin = spec
+        .stdin
+        .clone()
+        .map(|bytes| stream::iter([bytes]).boxed());
+    run_with(docker, spec, stdin).await
+}
+
+pub async fn run_with(
+    docker: &bollard::Docker,
+    spec: &RunSpec,
+    stdin: Option<BoxStream<'static, Vec<u8>>>,
+) -> Result<Ran, String> {
     let tag = format!(
         "{}-{}",
         std::process::id(),
@@ -223,7 +244,7 @@ pub async fn run(docker: &bollard::Docker, spec: &RunSpec) -> Result<Ran, String
     let mut env = spec.env.clone();
     env.push(format!("{TAG_VARIABLE}={tag}"));
     let options = CreateExecOptions {
-        attach_stdin: Some(spec.stdin.is_some()),
+        attach_stdin: Some(stdin.is_some()),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         tty: Some(false),
@@ -235,7 +256,7 @@ pub async fn run(docker: &bollard::Docker, spec: &RunSpec) -> Result<Ran, String
         .create_exec(&spec.container_id, options)
         .await
         .map_err(describe)?;
-    let outcome = follow(docker, &created.id, spec).await;
+    let outcome = follow(docker, &created.id, spec, stdin).await;
     if !matches!(outcome, Ok(Ran::Exited { .. })) {
         end(docker, &spec.container_id, &tag).await;
     }

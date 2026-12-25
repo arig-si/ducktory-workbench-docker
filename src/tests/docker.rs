@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::{changed, create_params, launch};
+use super::{changed, create_params, http_answer, launch, start_with_files, write_params};
 use crate::docker::{Docker, Engine};
 
 struct Cleanup(Arc<Engine>, String);
@@ -520,6 +520,78 @@ async fn a_command_runs_as_the_images_user_until_it_ends_or_times_out() {
 
     let answer = exec(&["no-such-command"], json!({})).await;
     assert_eq!(answer["result"]["exitCode"], 127, "{answer}");
+
+    conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
+        .await;
+    task.abort();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_file_arrives_whole_or_not_at_all() {
+    build_non_root_image();
+    let provider_id = format!("wprv_testfile{}", std::process::id());
+    let engine = Arc::new(Engine::connect().unwrap());
+    let _cleanup = Cleanup(engine.clone(), provider_id.clone());
+    let (server, files, task, _dir) =
+        start_with_files("real-file", engine.clone(), NON_ROOT_IMAGE).await;
+    let mut conn = server.accept().await;
+    conn.initialize_as(&provider_id).await;
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    changed(&mut conn).await;
+    let from = files.file_url("/cat.png");
+    let shell = |script: &str| json!({"workbenchId": "wb_1", "command": ["sh", "-c", script], "timeoutMs": 20_000});
+
+    let body: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+    let (answer, _) = tokio::join!(
+        conn.call("file/write", write_params(&from)),
+        files.serve(http_answer("200 OK", body.len(), &body))
+    );
+    assert_eq!(answer["result"], json!({}), "{answer}");
+    let seen = "cd /workspace/images; stat -c '%n %s %U' *; tail -c 3 cat.png | od -An -tu1";
+    let whole = conn.call("workbench/exec", shell(seen)).await;
+    let last = &body[body.len() - 3..];
+    assert_eq!(
+        whole["result"]["stdout"],
+        format!(
+            "cat.png 3000000 agent\n {:3} {:3} {:3}\n",
+            last[0], last[1], last[2]
+        ),
+        "{whole}"
+    );
+
+    let (cut, _) = tokio::join!(
+        conn.call("file/write", write_params(&from)),
+        files.serve(http_answer("200 OK", body.len(), &body[..1_000_000]))
+    );
+    assert_eq!(cut["error"]["code"], -32008, "{cut}");
+    assert_eq!(
+        conn.call("workbench/exec", shell(seen)).await["result"],
+        whole["result"]
+    );
+
+    for (path, reason) in [
+        ("/etc/cat.png", "Permission denied"),
+        ("/workspace/images", "directory"),
+    ] {
+        let mut params = write_params(&from);
+        params["path"] = json!(path);
+        let (refused, _) = tokio::join!(
+            conn.call("file/write", params),
+            files.serve(http_answer("200 OK", 2, b"hi"))
+        );
+        assert_eq!(refused["error"]["code"], -32008, "{refused}");
+        let data = refused["error"]["data"].as_str().unwrap();
+        assert!(data.contains(reason), "{data}");
+    }
+    let left = conn
+        .call(
+            "workbench/exec",
+            shell("find / -name '*.part' 2>/dev/null; true"),
+        )
+        .await;
+    assert_eq!(left["result"]["stdout"], "", "{left}");
 
     conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
         .await;

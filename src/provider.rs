@@ -5,19 +5,23 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::{Instant, timeout_at};
 
 use crate::agent::{Agent, Delivery, Limits};
 use crate::command;
 use crate::config::{Config, Ducktory, Harnesses, Offer, Workbenches, read_env_file};
 use crate::docker::{
-    ContainerSpec, Docker, ExecSpec, OFFER_LABEL, PROVIDER_LABEL, Ran, RunSpec, WORKBENCH_LABEL,
+    ContainerSpec, Docker, ExecSpec, FileSpec, OFFER_LABEL, PROVIDER_LABEL, Ran, RunSpec,
+    WORKBENCH_LABEL,
 };
+use crate::file;
 use crate::local;
 use crate::rpc::{
     self, COMMAND_TIMED_OUT, INVALID_PARAMS, METHOD_NOT_FOUND, NO_CAPACITY, Request, RpcError,
-    UNKNOWN_AGENT, UNKNOWN_OFFER, UNKNOWN_WORKBENCH, UNSUPPORTED_HARNESS,
+    TRANSFER_FAILED, UNKNOWN_AGENT, UNKNOWN_OFFER, UNKNOWN_WORKBENCH, UNSUPPORTED_HARNESS,
 };
 
 pub type Out = UnboundedSender<String>;
@@ -103,6 +107,7 @@ pub struct Provider {
     limits: Limits,
     offers_json: Value,
     docker: Arc<dyn Docker>,
+    http: reqwest::Client,
     inner: Mutex<Inner>,
     adopted: tokio::sync::Mutex<Option<String>>,
 }
@@ -170,6 +175,33 @@ fn string_param(params: &Value, name: &str) -> Result<String, RpcError> {
     }
 }
 
+fn timeout_param(params: &Value) -> Result<Duration, RpcError> {
+    params
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .filter(|ms| (1..=MAX_TIMEOUT_MILLISECONDS).contains(ms))
+        .map(Duration::from_millis)
+        .ok_or(RpcError::new(INVALID_PARAMS))
+}
+
+fn https_param(params: &Value, name: &str) -> Result<reqwest::Url, RpcError> {
+    reqwest::Url::parse(&string_param(params, name)?)
+        .ok()
+        .filter(|url| url.scheme() == "https")
+        .ok_or(RpcError::new(INVALID_PARAMS))
+}
+
+fn without_url(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut reason = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        reason = format!("{reason}: {cause}");
+        source = cause.source();
+    }
+    reason
+}
+
 fn run_spec(params: &Value, container_id: String) -> Result<RunSpec, RpcError> {
     let invalid = || RpcError::new(INVALID_PARAMS);
     let command: Vec<String> = params
@@ -200,17 +232,12 @@ fn run_spec(params: &Value, container_id: String) -> Result<RunSpec, RpcError> {
             .collect::<Result<_, _>>()?,
         Some(_) => return Err(invalid()),
     };
-    let timeout = params
-        .get("timeoutMs")
-        .and_then(Value::as_u64)
-        .filter(|ms| (1..=MAX_TIMEOUT_MILLISECONDS).contains(ms))
-        .ok_or_else(invalid)?;
     Ok(RunSpec {
         container_id,
         command,
         stdin,
         env,
-        within: Duration::from_millis(timeout),
+        within: timeout_param(params)?,
     })
 }
 
@@ -219,19 +246,21 @@ impl Provider {
         config: &Config,
         docker: Arc<dyn Docker>,
         agent_executable: PathBuf,
+        http: reqwest::Client,
     ) -> Arc<Provider> {
         let limits = Limits {
             messages: config.kept_messages,
             bytes: config.kept_mebibytes << 20,
             ack_interval: std::time::Duration::from_millis(config.ack_interval_milliseconds),
         };
-        Provider::with_limits(config, docker, agent_executable, limits)
+        Provider::with_limits(config, docker, agent_executable, http, limits)
     }
 
     pub fn with_limits(
         config: &Config,
         docker: Arc<dyn Docker>,
         agent_executable: PathBuf,
+        http: reqwest::Client,
         limits: Limits,
     ) -> Arc<Provider> {
         let offers = config
@@ -247,6 +276,7 @@ impl Provider {
             limits,
             offers_json: json!({ "offers": offers }),
             docker,
+            http,
             inner: Mutex::default(),
             adopted: tokio::sync::Mutex::new(None),
         })
@@ -397,6 +427,7 @@ impl Provider {
             "workbench/create" => self.create(params).await,
             "workbench/destroy" => self.destroy(params).await.into(),
             "workbench/exec" => self.run_command(&request.id, params).await.into(),
+            "file/write" => self.write_file(params).await.into(),
             "agent/start" => self.start_agent(params).await.into(),
             "agent/stop" => self.stop_agent(params).await.into(),
             "agent/attach" => self.attach(request, out).await,
@@ -577,6 +608,47 @@ impl Provider {
                 request_id, exit_code, stdout, stderr, unread,
             )),
         }
+    }
+
+    async fn write_file(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = string_param(params, "workbenchId")?;
+        let path = string_param(params, "path")?;
+        let from = https_param(params, "from")?;
+        let deadline = Instant::now() + timeout_param(params)?;
+        self.sync(false).await?;
+        let container_id = self.ready_container(&id)?;
+        let written = self.fetch_into(container_id, path, from, deadline).await;
+        if !self.inner.lock().unwrap().workbenches.contains_key(&id) {
+            return Err(RpcError::new(UNKNOWN_WORKBENCH));
+        }
+        written.map_err(|reason| RpcError::new(TRANSFER_FAILED).with_data(reason))?;
+        Ok(json!({}))
+    }
+
+    async fn fetch_into(
+        &self,
+        container_id: String,
+        path: String,
+        from: reqwest::Url,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let response = timeout_at(deadline, self.http.get(from).send())
+            .await
+            .map_err(|_| file::timed_out())?
+            .map_err(without_url)?;
+        if !response.status().is_success() {
+            return Err(format!("the address answered {}", response.status()));
+        }
+        let body = response
+            .bytes_stream()
+            .map(|chunk| chunk.map(|bytes| bytes.to_vec()).map_err(without_url))
+            .boxed();
+        let spec = FileSpec {
+            container_id,
+            path,
+            within: deadline.saturating_duration_since(Instant::now()),
+        };
+        self.docker.write_file(&spec, body).await
     }
 
     async fn start_agent(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
