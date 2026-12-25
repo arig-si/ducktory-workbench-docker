@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant, timeout_at};
 
 use crate::agent::{Agent, Delivery, Limits};
 use crate::command;
-use crate::config::{Config, Ducktory, Harnesses, Offer, Workbenches, read_env_file};
+use crate::config::{Api, Config, Ducktory, Harnesses, Model, Offer, Workbenches, read_env_file};
 use crate::docker::{
     ContainerSpec, Docker, ExecSpec, FileSpec, OFFER_LABEL, PROVIDER_LABEL, Ran, RunSpec,
     WORKBENCH_LABEL,
@@ -100,6 +101,7 @@ struct Inner {
 const MAX_TIMEOUT_MILLISECONDS: u64 = 3_600_000;
 
 pub struct Provider {
+    matara_url: String,
     offers: Vec<Offer>,
     harnesses: Harnesses,
     workbenches: Workbenches,
@@ -125,33 +127,104 @@ pub(crate) fn data_dir(ducktory: &Ducktory, workbench: &str) -> Result<PathBuf, 
     Ok(ducktory.data_dir.join(workbench))
 }
 
+/// The `inference` of `agent/start`: where an Extension offers this agent its model.
+#[derive(Deserialize)]
+pub(crate) struct Inference {
+    path: String,
+    api: Api,
+    key: String,
+    model: OfferedModel,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferedModel {
+    id: String,
+    input: Option<f64>,
+    output: Option<f64>,
+    cached_read: Option<f64>,
+    cached_write: Option<f64>,
+    context_window: Option<u64>,
+}
+
+impl From<OfferedModel> for Model {
+    fn from(offered: OfferedModel) -> Model {
+        Model {
+            id: offered.id,
+            input: offered.input,
+            output: offered.output,
+            cached_read: offered.cached_read,
+            cached_write: offered.cached_write,
+            context_window: offered.context_window,
+        }
+    }
+}
+
+/// `path` at the Matara the provider's WebSocket is connected to.
+fn at_matara(matara_url: &str, path: &str) -> Result<String, String> {
+    let (scheme, rest) = matara_url
+        .split_once("://")
+        .ok_or("matara_url has no scheme")?;
+    let host = rest.split('/').next().unwrap_or(rest);
+    let scheme = if scheme == "wss" { "https" } else { "http" };
+    Ok(format!("{scheme}://{host}{path}"))
+}
+
+/// The model's variables from `agent/start`, or from the configuration without `inference`.
+fn model_env(
+    ducktory: &Ducktory,
+    matara_url: &str,
+    inference: Option<Inference>,
+) -> Result<Vec<(String, String)>, String> {
+    let (mut env, base_url, api, models) = match inference {
+        Some(offered) => (
+            vec![("DUCKTORY_API_KEY".to_string(), offered.key)],
+            at_matara(matara_url, &offered.path)?,
+            offered.api,
+            vec![offered.model.into()],
+        ),
+        None => {
+            let (Some(env_file), Some(base_url)) = (&ducktory.env_file, &ducktory.base_url) else {
+                return Err("the provider has no model of its own for the Ducktory Harness, and the Station names no Extension for it".into());
+            };
+            let env: Vec<(String, String)> = read_env_file(env_file)?
+                .into_iter()
+                .filter_map(|line| {
+                    line.split_once('=')
+                        .map(|(n, v)| (n.to_string(), v.to_string()))
+                })
+                .collect();
+            if !env
+                .iter()
+                .any(|(name, value)| name == "DUCKTORY_API_KEY" && !value.trim().is_empty())
+            {
+                return Err(format!(
+                    "DUCKTORY_API_KEY is not set in {}",
+                    env_file.display()
+                ));
+            }
+            (env, base_url.clone(), ducktory.api, ducktory.models.clone())
+        }
+    };
+    let models = serde_json::to_string(&models).map_err(|e| e.to_string())?;
+    env.extend([
+        ("DUCKTORY_BASE_URL".into(), base_url),
+        ("DUCKTORY_API".into(), api.name().into()),
+        ("DUCKTORY_MODELS".into(), models),
+    ]);
+    Ok(env)
+}
+
 pub(crate) fn ducktory_env(
     ducktory: &Ducktory,
     container: &str,
     data: &Path,
+    matara_url: &str,
+    inference: Option<Inference>,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut env: Vec<(String, String)> = read_env_file(&ducktory.env_file)?
-        .into_iter()
-        .filter_map(|line| {
-            line.split_once('=')
-                .map(|(n, v)| (n.to_string(), v.to_string()))
-        })
-        .collect();
-    if !env
-        .iter()
-        .any(|(name, value)| name == "DUCKTORY_API_KEY" && !value.trim().is_empty())
-    {
-        return Err(format!(
-            "DUCKTORY_API_KEY is not set in {}",
-            ducktory.env_file.display()
-        ));
-    }
-    let models = serde_json::to_string(&ducktory.models).map_err(|e| e.to_string())?;
+    let mut env = model_env(ducktory, matara_url, inference)?;
     env.extend([
         ("DUCKTORY_CONTAINER".into(), container.to_string()),
-        ("DUCKTORY_BASE_URL".into(), ducktory.base_url.clone()),
-        ("DUCKTORY_API".into(), ducktory.api.name().into()),
-        ("DUCKTORY_MODELS".into(), models),
         (
             "DUCKTORY_DATA_DIR".into(),
             data.to_string_lossy().into_owned(),
@@ -269,6 +342,7 @@ impl Provider {
             .map(|o| json!({"name": o.name, "labels": o.labels, "capacity": o.capacity}))
             .collect::<Vec<_>>();
         Arc::new(Provider {
+            matara_url: config.matara_url.clone(),
             offers: config.offers.clone(),
             harnesses: config.harnesses.clone(),
             workbenches: config.workbenches.clone(),
@@ -654,6 +728,15 @@ impl Provider {
     async fn start_agent(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "workbenchId")?;
         let harness_name = string_param(params, "harness")?;
+        let inference = match params.get("inference") {
+            None => None,
+            Some(_) if harness_name != "ducktory" => {
+                return Err(RpcError::new(UNSUPPORTED_HARNESS));
+            }
+            Some(offered) => {
+                Some(Inference::deserialize(offered).map_err(|_| RpcError::new(INVALID_PARAMS))?)
+            }
+        };
         self.sync(false).await?;
         let lock = self.lock_for(&id);
         let _exclusive = lock.lock().await;
@@ -685,7 +768,8 @@ impl Provider {
             tokio::fs::create_dir_all(&data)
                 .await
                 .map_err(|e| fail(format!("cannot create {}: {e}", data.display())))?;
-            let env = ducktory_env(ducktory, &container, &data).map_err(fail)?;
+            let env = ducktory_env(ducktory, &container, &data, &self.matara_url, inference)
+                .map_err(fail)?;
             local::spawn(&self.agent_executable, &env).map_err(|e| {
                 tracing::error!(workbench = %id, error = %e, "cannot start the Ducktory agent");
                 RpcError::internal(e)

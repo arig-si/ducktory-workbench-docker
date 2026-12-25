@@ -72,12 +72,14 @@ harnesses:
 
 | Key | Meaning |
 | --- | --- |
-| `env_file` | Required. The agent's environment, such as `DUCKTORY_API_KEY`. The agent gets nothing else from the provider's environment but `DOCKER_HOST`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY`, `DOCKER_API_VERSION`, `DUCKTORY_LOG`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, in upper and lower case). |
+| `env_file` | The agent's environment, such as `DUCKTORY_API_KEY`. The agent gets nothing else from the provider's environment but `DOCKER_HOST`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY`, `DOCKER_API_VERSION`, `DUCKTORY_LOG`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, in upper and lower case). |
 | `base_url` | The OpenAI-compatible API, version included. |
 | `api` | Optional. `responses` (default) or `chat`: which OpenAI API the agent calls. Many compatible servers offer only `chat`. |
 | `models` | The models Matara can choose from; the first is the default. A price is USD per million tokens (`input`, `output`, `cached_read`, `cached_write`); a model without prices reports no cost. `context_window` is the model's context size in tokens; without it the agent uses what it knows of the model, or a default, to decide when to summarize. |
 | `data_dir` | Optional, default `ducktory-data` (relative to the provider's working directory). The agent's data folder, one per Workbench; it keeps its sessions in `sessions` below it. the provider deletes a Workbench's folder when the Workbench is destroyed. A new agent process resumes its session (`session/resume`) from it. |
 | `max_model_calls`, `turn_timeout_seconds` | Limits of one Turn. Defaults: 200 and 7200. |
+
+Leave out `env_file`, `base_url` and `models` when every model comes from Matara. An `agent/start` with `inference` brings its own: the agent then calls that path at the Matara of `matara_url`, with the model and the key it was given, and not the API configured here.
 
 The agent, [`crates/ducktory-agent`](crates/ducktory-agent), gets these as `DUCKTORY_BASE_URL`, `DUCKTORY_API`, `DUCKTORY_MODELS` (JSON), `DUCKTORY_MAX_MODEL_CALLS`, `DUCKTORY_TURN_TIMEOUT_SECONDS` and `DUCKTORY_DATA_DIR` (the Workbench's folder), and the container's id as `DUCKTORY_CONTAINER`.
 
