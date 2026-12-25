@@ -18,6 +18,7 @@ use futures_util::stream::BoxStream;
 use tokio::io::AsyncWrite;
 
 use crate::command::{self, Tail};
+use crate::file::{self, Body};
 
 pub const PROVIDER_LABEL: &str = "si.arig.ducktory.workbench-provider";
 pub const WORKBENCH_LABEL: &str = "si.arig.ducktory.workbench-id";
@@ -55,6 +56,13 @@ pub struct RunSpec {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct FileSpec {
+    pub container_id: String,
+    pub path: String,
+    pub within: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Ran {
     Exited {
         exit_code: i64,
@@ -86,6 +94,7 @@ pub trait Docker: Send + Sync {
     async fn restart(&self, container_id: &str) -> Result<(), String>;
     async fn exec(&self, spec: &ExecSpec) -> Result<Process, String>;
     async fn run(&self, spec: &RunSpec) -> Result<Ran, String>;
+    async fn write_file(&self, spec: &FileSpec, body: Body) -> Result<(), String>;
 }
 
 const MAX_FRAME: usize = 16 << 20;
@@ -280,5 +289,9 @@ impl Docker for Engine {
 
     async fn run(&self, spec: &RunSpec) -> Result<Ran, String> {
         command::run(&self.docker, spec).await
+    }
+
+    async fn write_file(&self, spec: &FileSpec, body: Body) -> Result<(), String> {
+        file::write(&self.docker, spec, body).await
     }
 }

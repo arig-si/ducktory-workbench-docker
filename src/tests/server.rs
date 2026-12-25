@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -66,6 +66,23 @@ impl Server {
             .with_root_certificates(roots)
             .with_no_client_auth();
         (server, Arc::new(client))
+    }
+
+    pub fn file_url(&self, path: &str) -> String {
+        let port = self.listener.local_addr().unwrap().port();
+        format!("https://localhost:{port}{path}")
+    }
+
+    pub async fn serve(&self, answer: Vec<u8>) -> String {
+        let tcp = self.accept_tcp().await;
+        let mut tls = self.tls.as_ref().unwrap().accept(tcp).await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(tls.read_u8().await.unwrap());
+        }
+        tls.write_all(&answer).await.unwrap();
+        let _ = tls.shutdown().await;
+        String::from_utf8(request).unwrap()
     }
 
     pub async fn accept_tcp(&self) -> TcpStream {

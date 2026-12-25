@@ -2,6 +2,7 @@ mod agent;
 mod command;
 mod config;
 mod docker;
+mod file;
 mod local;
 mod provider;
 mod rpc;
@@ -46,6 +47,10 @@ pub(crate) fn log_filter(spec: Option<&str>) -> EnvFilter {
         "tokio_tungstenite",
         "bollard",
         "bollard::docker",
+        "reqwest",
+        "hyper",
+        "hyper_util",
+        "h2",
     ]
     .iter()
     .fold(filter, |filter, target| {
@@ -53,8 +58,14 @@ pub(crate) fn log_filter(spec: Option<&str>) -> EnvFilter {
     })
 }
 
+#[allow(deprecated)]
+pub(crate) fn choose_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() {
+    choose_tls_provider();
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(log_filter(std::env::var("DUCKTORY_LOG").ok().as_deref()))
@@ -83,7 +94,12 @@ async fn main() {
         eprintln!("{e}");
         std::process::exit(2);
     }
-    let provider = provider::Provider::new(&config, std::sync::Arc::new(engine), executable);
+    let provider = provider::Provider::new(
+        &config,
+        std::sync::Arc::new(engine),
+        executable,
+        reqwest::Client::new(),
+    );
     let run = socket::run(
         provider,
         socket::Settings {

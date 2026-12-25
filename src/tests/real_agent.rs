@@ -221,7 +221,7 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
         dir.0.join("sessions").display()
     ))
     .unwrap();
-    let provider = Provider::new(&config, engine.clone(), agent);
+    let provider = Provider::new(&config, engine.clone(), agent, super::http_client(None));
     let task = tokio::spawn(socket::run(
         provider,
         socket::Settings {
