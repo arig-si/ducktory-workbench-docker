@@ -65,10 +65,13 @@ pub struct Harnesses {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Ducktory {
-    pub env_file: PathBuf,
-    pub base_url: String,
+    #[serde(default)]
+    pub env_file: Option<PathBuf>,
+    #[serde(default)]
+    pub base_url: Option<String>,
     #[serde(default)]
     pub api: Api,
+    #[serde(default)]
     pub models: Vec<Model>,
     #[serde(default = "default_max_model_calls")]
     pub max_model_calls: u32,
@@ -241,11 +244,18 @@ impl Config {
 
 impl Ducktory {
     fn validate(&self) -> Result<(), String> {
-        if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
-            return Err("harness ducktory: base_url must start with http:// or https://".into());
+        if self.env_file.is_some() != self.base_url.is_some() {
+            return Err("harness ducktory: env_file and base_url go together".into());
         }
-        if self.models.is_empty() {
-            return Err("harness ducktory: models is empty".into());
+        if let Some(base_url) = &self.base_url {
+            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+                return Err(
+                    "harness ducktory: base_url must start with http:// or https://".into(),
+                );
+            }
+            if self.models.is_empty() {
+                return Err("harness ducktory: models is empty".into());
+            }
         }
         let mut ids = BTreeSet::new();
         for model in &self.models {
@@ -428,7 +438,7 @@ harnesses:
     fn ducktory_has_its_own_settings_with_generous_limits() {
         let c = Config::parse(DUCKTORY).unwrap();
         let d = c.harnesses.ducktory.unwrap();
-        assert_eq!(d.env_file, PathBuf::from("/etc/matara/ducktory.env"));
+        assert_eq!(d.env_file, Some(PathBuf::from("/etc/matara/ducktory.env")));
         assert_eq!(d.models[0].id, "gpt-5");
         assert_eq!(d.models[0].input, None);
         assert_eq!(d.models[1].output, Some(2.0));

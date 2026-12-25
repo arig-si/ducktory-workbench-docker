@@ -59,6 +59,37 @@ async fn the_ducktory_agent_runs_beside_the_provider_with_its_settings_and_the_c
 }
 
 #[tokio::test]
+async fn the_model_an_extension_offers_takes_the_place_of_the_configured_one() {
+    let run = start("ducktory-inference", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let mut params = json!({"workbenchId": "wb_1", "harness": "ducktory", "inference": {
+        "path": "/ext/ai.ducktory.chatgpt/v1", "api": "responses", "key": "wi_1.signed",
+        "model": {"id": "gpt-6-luna", "input": 0.1, "output": 0.5, "cachedRead": 0.01, "contextWindow": 272000}
+    }});
+    params["harness"] = json!("echo");
+    let refused = conn.call("agent/start", params.clone()).await;
+    assert_eq!(refused["error"]["code"], -32003);
+    params["harness"] = json!("ducktory");
+    let answer = conn.call("agent/start", params).await;
+    assert_eq!(answer["result"], json!({}));
+    conn.call("agent/attach", attach_params(0)).await;
+    let (_, hello) = client_message(&mut conn).await;
+    let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+    assert_eq!(hello["key"], "wi_1.signed");
+    let base = hello["base"].as_str().unwrap();
+    assert!(base.starts_with("http://127.0.0.1:") || base.starts_with("http://localhost:"));
+    assert!(base.ends_with("/ext/ai.ducktory.chatgpt/v1"), "{base}");
+    assert_eq!(hello["api"], "responses");
+    assert_eq!(
+        hello["models"],
+        json!([{"id": "gpt-6-luna", "input": 0.1, "output": 0.5, "cached_read": 0.01, "context_window": 272000}])
+    );
+    assert_eq!(hello["calls"], "7");
+}
+
+#[tokio::test]
 async fn destroying_the_workbench_stops_the_ducktory_agent() {
     let run = start("ducktory-destroy", "t").await;
     let mut conn = run.server.accept().await;
@@ -134,6 +165,8 @@ async fn the_ducktory_agent_needs_an_api_key_and_says_so() {
         config.harnesses.ducktory.as_ref().unwrap(),
         "c",
         std::path::Path::new("/s"),
+        "ws://x",
+        None,
     )
     .unwrap_err();
     assert!(

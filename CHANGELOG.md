@@ -6,6 +6,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Added
 
+- `agent/start` may carry `inference`: the Ducktory Harness then uses the model an Extension offers at Matara instead of the configured one. `env_file`, `base_url` and `models` of `harnesses.ducktory` are optional. (#24)
 - `file/write` fetches an `https` URL and writes it as a file in a ready Workbench, whole or not at all. (#23)
 - The Claude Code Workbench image has the agent user's `~/.local/bin` first on `PATH`, for the agent and for `workbench/exec`. (#21)
 - `workbench/exec` runs a command in a ready Workbench as the agent's user and returns its exit code, stdout and stderr. The Claude Code Workbench image includes `curl`. (#20)
