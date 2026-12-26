@@ -116,6 +116,7 @@ impl FakeDocker {
         ]);
         let spec = ContainerSpec {
             network: None,
+            env: Vec::new(),
             image: "x".into(),
             labels,
         };

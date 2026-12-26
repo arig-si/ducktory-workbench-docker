@@ -29,6 +29,7 @@ pub struct ContainerSpec {
     pub image: String,
     pub labels: BTreeMap<String, String>,
     pub network: Option<String>,
+    pub env: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +152,7 @@ impl Docker for Engine {
             entrypoint: Some(vec!["tail".into()]),
             cmd: Some(vec!["-f".into(), "/dev/null".into()]),
             labels: Some(spec.labels.clone().into_iter().collect()),
+            env: Some(spec.env.clone()),
             host_config: Some(HostConfig {
                 init: Some(true),
                 network_mode: spec.network.clone(),
