@@ -245,12 +245,17 @@ pub enum Limit {
 
 pub struct Failed {
     pub limit: Option<Limit>,
+    pub refused: bool,
     pub error: Error,
 }
 
 impl From<Error> for Failed {
     fn from(error: Error) -> Failed {
-        Failed { limit: None, error }
+        Failed {
+            limit: None,
+            refused: false,
+            error,
+        }
     }
 }
 
@@ -295,11 +300,37 @@ pub async fn run<W: Wire>(
 ) -> Result<Ended, Failed> {
     let history = agent.messages().len();
     let ended = invoke(shared, agent, prompt, wire, model, meter, cancelled).await;
-    if ended.is_err() {
-        agent.messages_mut().truncate(history);
+    if let Err(failed) = &ended {
+        if failed.refused {
+            agent.messages_mut().truncate(history);
+        } else {
+            close(agent.messages_mut(), &failed.error.message);
+        }
         save(agent).await;
     }
     ended
+}
+
+fn close(messages: &mut Vec<Message>, reason: &str) {
+    if messages.last().is_some_and(|last| last.role == Role::User) {
+        messages.push(Message::new(
+            Role::Assistant,
+            vec![ContentBlock::text(reason)],
+        ));
+    }
+}
+
+fn refused(error: &strands::Error) -> bool {
+    match error {
+        strands::Error::ContextWindowOverflow(_) => true,
+        strands::Error::Model(error) => {
+            let message = error.to_string();
+            ["400 ", "413 ", "422 "]
+                .iter()
+                .any(|status| message.starts_with(status))
+        }
+        _ => false,
+    }
 }
 
 enum Stop {
@@ -412,8 +443,13 @@ async fn invoke<W: Wire>(
         }
         (Some(e), _) => {
             let limit = matches!(e, strands::Error::MaxTokens(_)).then_some(Limit::Tokens);
+            let refused = refused(&e);
             let error = error::failure("The model call failed", &e.to_string(), key);
-            return Err(Failed { limit, error });
+            return Err(Failed {
+                limit,
+                refused,
+                error,
+            });
         }
         (None, Some(answer)) => answer,
         (None, None) => {
@@ -440,7 +476,11 @@ async fn invoke<W: Wire>(
             ),
             key,
         );
-        return Err(Failed { limit, error });
+        return Err(Failed {
+            limit,
+            refused: false,
+            error,
+        });
     }
     let usage = answer
         .metrics()
