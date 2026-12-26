@@ -1520,6 +1520,56 @@ mod version_2 {
     }
 
     #[tokio::test]
+    async fn new_mcp_servers_from_a_resume_apply_before_a_waiting_prompt() {
+        let model = fake_model(vec![
+            tool_reply("echo", "{\"text\":\"ping\"}", 1, 1),
+            text_reply("done", 1, 1),
+            text_reply("again", 1, 1),
+        ])
+        .await;
+        let mut client = Client::start(settings(&model));
+        open(&mut client, true).await;
+        client.call("session/prompt", words(&client, "first")).await;
+        let call = loop {
+            let line = client.lines.next_line().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["method"] != "mcp/message" {
+                continue;
+            }
+            if message["params"]["method"] == "tools/call" {
+                break message;
+            }
+            let reply = client.mcp(&message["params"]);
+            client
+                .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
+                .await;
+        };
+        let resumed = client
+            .call(
+                "session/resume",
+                json!({"sessionId": client.session, "cwd": "/workspace", "mcpServers": [{"type": "acp", "name": "matara", "serverId": "srv-2"}]}),
+            )
+            .await;
+        assert!(resumed["result"].is_object(), "{resumed}");
+        let params = words(&client, "kumquat");
+        let second = ask(&mut client, "session/prompt", params).await;
+        let reply = client.mcp(&call["params"]);
+        client
+            .send(json!({"jsonrpc": "2.0", "id": call["id"], "result": reply}))
+            .await;
+        let heard = until_answer(&mut client, second).await;
+        assert_eq!(
+            heard[heard.len() - 2]["params"]["update"]["stopReason"],
+            "end_turn"
+        );
+        until_idle(&mut client).await;
+        assert_eq!(client.mcp_calls.last().unwrap()["serverId"], "srv-2");
+        let requests = model.requests.lock().unwrap().clone();
+        assert!(!requests[1].to_string().contains("kumquat"));
+        assert!(requests[2].to_string().contains("kumquat"));
+    }
+
+    #[tokio::test]
     async fn a_prompt_during_the_final_answer_continues_the_same_work() {
         let model = fake_model(vec![
             Reply::After(Duration::from_millis(600), text_reply("one", 1, 1)),
@@ -1710,7 +1760,11 @@ mod version_2 {
                 json!({"sessionId": "0123abcd", "cwd": "/workspace", "mcpServers": []}),
             )
             .await;
-        assert!(missing["error"].is_object(), "{missing}");
+        assert_eq!(missing["error"]["code"], -32002, "{missing}");
+        let relative = client
+            .call("session/list", json!({"cwd": "workspace"}))
+            .await;
+        assert_eq!(relative["error"]["code"], -32602, "{relative}");
     }
 
     #[tokio::test]

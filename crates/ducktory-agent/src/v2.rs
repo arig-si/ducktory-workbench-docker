@@ -20,7 +20,10 @@ use agent_client_protocol::{
 use std::{
     collections::VecDeque,
     path::Path,
-    sync::{Arc, Mutex as Queue},
+    sync::{
+        Arc, Mutex as Queue,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{Mutex, watch};
 
@@ -55,8 +58,6 @@ struct State {
     session: Session,
     outbox: Option<Arc<Outbox>>,
     current: Option<Waiting>,
-    installed: bool,
-    stale: bool,
     closing: bool,
 }
 
@@ -71,6 +72,7 @@ struct Harness {
     shared: Shared,
     state: Arc<Mutex<State>>,
     held: Arc<Queue<VecDeque<Waiting>>>,
+    stale: Arc<AtomicBool>,
     working: Arc<watch::Sender<bool>>,
 }
 
@@ -169,10 +171,11 @@ fn insert(outbox: &Outbox, mut waiting: Waiting) -> Result<String, Error> {
 fn next_held(
     held: &Queue<VecDeque<Waiting>>,
     outbox: &Outbox,
+    stale: &AtomicBool,
     cancelled: &watch::Receiver<u64>,
 ) -> Option<Result<String, Error>> {
     let mut held = held.lock().unwrap();
-    if cancelled.has_changed().unwrap_or(false) {
+    if stale.load(Ordering::SeqCst) || cancelled.has_changed().unwrap_or(false) {
         return None;
     }
     held.pop_front().map(|waiting| insert(outbox, waiting))
@@ -186,9 +189,9 @@ impl Harness {
     }
 
     fn steer(&self, outbox: Arc<Outbox>, cancelled: watch::Receiver<u64>) -> Steer {
-        let held = self.held.clone();
+        let (held, stale) = (self.held.clone(), self.stale.clone());
         Arc::new(move || {
-            std::iter::from_fn(|| next_held(&held, &outbox, &cancelled))
+            std::iter::from_fn(|| next_held(&held, &outbox, &stale, &cancelled))
                 .filter_map(|text| {
                     text.map_err(|e| eprintln!("A prompt cannot be shown: {e}"))
                         .ok()
@@ -253,21 +256,26 @@ impl Harness {
         if state.closing {
             return responder.respond_with_error(Error::invalid_params());
         }
-        if state.session.phase == Phase::Open {
-            if id != state.session.id {
-                return responder.respond_with_error(Error::invalid_params());
-            }
-            state.session.servers = setup.servers;
-            if setup.system_prompt.is_some() {
-                state.session.system_prompt = setup.system_prompt;
-            }
-            state.stale = true;
-        } else {
-            let folder = self.shared.settings.data_dir.join(session::FOLDER);
-            if !session::exists(&folder, &id) {
-                return responder.respond_with_error(unknown(r.session_id));
-            }
+        let open = state.session.phase == Phase::Open;
+        let folder = self.shared.settings.data_dir.join(session::FOLDER);
+        if !(open && id == state.session.id) && !session::exists(&folder, &id) {
+            return responder.respond_with_error(unknown(r.session_id));
+        }
+        if !open {
             self.open(&mut state, cx, id, setup);
+        } else if id != state.session.id {
+            return responder.respond_with_error(Error::invalid_params());
+        } else {
+            let system_prompt = setup
+                .system_prompt
+                .or_else(|| state.session.system_prompt.clone());
+            if setup.servers != state.session.servers
+                || system_prompt != state.session.system_prompt
+            {
+                state.session.servers = setup.servers;
+                state.session.system_prompt = system_prompt;
+                self.stale.store(true, Ordering::SeqCst);
+            }
         }
         state.session.resumed = true;
         state
@@ -283,7 +291,7 @@ impl Harness {
         r: ListSessionsRequest,
         responder: Responder<ListSessionsResponse>,
     ) -> Result<(), Error> {
-        if r.cursor.is_some() {
+        if r.cursor.is_some() || r.cwd.as_ref().is_some_and(|cwd| !cwd.0.is_absolute()) {
             return responder.respond_with_error(Error::invalid_params());
         }
         let state = self.state.lock().await;
@@ -438,10 +446,10 @@ impl Harness {
 
     async fn turn(&self, cancelled: &mut watch::Receiver<u64>) -> Result<(), Error> {
         let mut state = self.state.lock().await;
-        if std::mem::take(&mut state.stale) {
+        if self.stale.swap(false, Ordering::SeqCst) {
             state.session.agent = None;
         }
-        let installed = state.session.agent.is_some() && state.installed;
+        let installed = state.session.agent.is_some();
         let taken = turn::take_agent(&self.shared, &mut state.session).await;
         let servers = state.session.servers.clone();
         let meter = state.session.meter.clone();
@@ -477,7 +485,6 @@ impl Harness {
         let mut state = self.state.lock().await;
         if cancelled.has_changed().unwrap_or(false) {
             state.session.agent = Some(agent);
-            state.installed = true;
             drop(state);
             self.reject(Error::request_cancelled()).await;
             return Ok(());
@@ -503,7 +510,7 @@ impl Harness {
             if !matches!(ended, Ok(Ended::Answered(_))) {
                 break ended;
             }
-            match next_held(&self.held, &outbox, cancelled) {
+            match next_held(&self.held, &outbox, &self.stale, cancelled) {
                 Some(next) => text = next?,
                 None => break ended,
             }
@@ -511,7 +518,6 @@ impl Harness {
         steering.remove();
         let mut state = self.state.lock().await;
         state.session.agent = Some(agent);
-        state.installed = true;
         drop(state);
         let stop_reason = match ended {
             Ok(Ended::Answered(_)) => StopReason::EndTurn,
@@ -531,18 +537,19 @@ impl Harness {
 pub fn agent(shared: Shared) -> impl ConnectTo<Client> {
     let harness = Harness {
         state: Arc::new(Mutex::new(State {
-            session: Session::new(&shared.settings),
+            session: Session {
+                phase: Phase::Ready,
+                ..Session::new(&shared.settings)
+            },
             outbox: None,
             current: None,
-            installed: false,
-            stale: false,
             closing: false,
         })),
         held: Arc::new(Queue::new(VecDeque::new())),
+        stale: Arc::new(AtomicBool::new(false)),
         working: Arc::new(watch::channel(false).0),
         shared,
     };
-    let initialize = harness.clone();
     let new_session = harness.clone();
     let resume = harness.clone();
     let list = harness.clone();
@@ -556,10 +563,6 @@ pub fn agent(shared: Shared) -> impl ConnectTo<Client> {
             async move |_: InitializeRequest,
                         responder: Responder<InitializeResponse>,
                         _cx: ConnectionTo<Client>| {
-                let mut state = initialize.state.lock().await;
-                if state.session.phase == Phase::Starting {
-                    state.session.phase = Phase::Ready;
-                }
                 responder.respond(
                     InitializeResponse::new(
                         ProtocolVersion::V2,

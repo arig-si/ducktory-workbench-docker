@@ -47,6 +47,8 @@ A client that sends `initialize` with `protocolVersion` 2 gets version 2 on that
 - The agent declares `capabilities.session.systemPrompt` and `capabilities.session.mcp.acp`, and also answers `session/list` and `session/close`. A process holds one session at a time.
 - `session/prompt` is answered with a `messageId` once the prompt is in the history. `user_message` and `state_update` `running` follow, and `idle` ends the work with the stop reason `end_turn`, `cancelled`, `max_tokens`, `max_turn_requests`, or `error` with the reason. A prompt that cannot be started, for example because the MCP tools cannot be listed, is answered with an error instead.
 - A prompt that arrives while the agent works is inserted before the next request to the model, and answered then; a running tool is not interrupted for it. If the model has already finished, the same work goes on with that prompt, without an `idle` between. `session/cancel` and `session/close` refuse prompts still waiting. A repeated `idempotencyKey` does not insert a prompt again.
+- When a run fails, its prompts and what it did leave the model's history, as on version 1; the replay still shows them.
+- A `session/resume` of the open session that changes its MCP servers or system prompt applies from the next work, and waiting prompts wait for it.
 - Tool calls are `tool_call_update`s and the todo list is a `plan_update`. Token usage is not sent.
 - `session/resume` with `replayFrom` `{"type": "start"}` replays the session from the `history` folder of `DUCKTORY_DATA_DIR`. It holds what was said on version 2 only: turns made on version 1 are not replayed, though the model still has them.
 
