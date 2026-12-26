@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 use strands::{
     SaveLatestStrategy, SessionManager,
     storage::LocalFileStorage,
@@ -21,6 +24,16 @@ pub fn is_valid_id(id: &str) -> bool {
 
 pub fn exists(dir: &Path, id: &str) -> bool {
     is_valid_id(id) && folder(dir, id).is_dir()
+}
+
+pub fn saved(dir: &Path) -> BTreeSet<String> {
+    let Ok(folders) = std::fs::read_dir(dir.join("session")) else {
+        return BTreeSet::new();
+    };
+    folders
+        .filter_map(|folder| folder.ok()?.file_name().into_string().ok())
+        .filter(|id| is_valid_id(id))
+        .collect()
 }
 
 fn folder(dir: &Path, id: &str) -> PathBuf {
