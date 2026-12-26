@@ -7,7 +7,7 @@ repository = "https://github.com/arig-si/ducktory-workbench-docker"
 description = "The Ducktory Harness: an ACP agent that works in a Workbench's container."
 
 [dependencies]
-agent-client-protocol = { version = "=5.5.1", features = ["stdio", "unstable_end_turn_token_usage", "unstable_mcp_over_acp", "unstable_session_options"] }
+agent-client-protocol = { version = "=5.5.1", features = ["stdio", "unstable_end_turn_token_usage", "unstable_mcp_over_acp", "unstable_protocol_v2", "unstable_session_options"] }
 strands = { version = "=0.1.0", default-features = false, features = ["openai"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 async-trait = "0.1.92"

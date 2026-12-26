@@ -2,7 +2,7 @@
 
 The agent of the Ducktory Harness. The Workbench Provider runs it beside the provider, not in the container, and talks to it in ACP lines on stdin and stdout.
 
-It declares `agentCapabilities.mcpCapabilities.acp` and accepts only `acp` MCP servers in `session/new`, with the working directory `/workspace`. It discovers each server's tools with `tools/list` and forwards `tools/call` as `mcp/message`.
+What follows is ACP version 1; [version 2](#acp-version-2) differs as described there. The agent declares `agentCapabilities.mcpCapabilities.acp` and accepts only `acp` MCP servers in `session/new`, with the working directory `/workspace`. It discovers each server's tools with `tools/list` and forwards `tools/call` as `mcp/message`.
 
 ## Tools
 
@@ -40,6 +40,16 @@ After each model call the agent sends `session/update` `usage_update` with `used
 
 A Turn ends with an error after `DUCKTORY_MAX_MODEL_CALLS` model calls or `DUCKTORY_TURN_TIMEOUT_SECONDS` seconds.
 
+## ACP version 2
+
+A client that sends `initialize` with `protocolVersion` 2 gets version 2 on that connection. The tools, sessions, model option and cost are as above, in version 2's shapes:
+
+- The agent declares `capabilities.session.systemPrompt` and `capabilities.session.mcp.acp`, and also answers `session/list` and `session/close`. A process holds one session at a time.
+- `session/prompt` is answered with a `messageId` once the prompt is in the history. `user_message` and `state_update` `running` follow, and `idle` ends the work with the stop reason `end_turn`, `cancelled`, `max_tokens`, `max_turn_requests`, or `error` with the reason. A prompt that cannot be started, for example because the MCP tools cannot be listed, is answered with an error instead.
+- A prompt that arrives while the agent works is inserted before the next request to the model, and answered then; a running tool is not interrupted for it. If the model has already finished, the same work goes on with that prompt, without an `idle` between. `session/cancel` and `session/close` refuse prompts still waiting. A repeated `idempotencyKey` does not insert a prompt again.
+- Tool calls are `tool_call_update`s and the todo list is a `plan_update`. Token usage is not sent.
+- `session/resume` with `replayFrom` `{"type": "start"}` replays the session from the `history` folder of `DUCKTORY_DATA_DIR`. It holds what was said on version 2 only: turns made on version 1 are not replayed, though the model still has them.
+
 ## Environment
 
 | Variable | Meaning |
@@ -49,7 +59,7 @@ A Turn ends with an error after `DUCKTORY_MAX_MODEL_CALLS` model calls or `DUCKT
 | `DUCKTORY_BASE_URL` | The OpenAI-compatible API, version included. |
 | `DUCKTORY_API` | `responses` (default) or `chat`. |
 | `DUCKTORY_MODELS` | JSON: `[{"id": "...", "input": 1.0, "output": 2.0, "cached_read": 0.1, "cached_write": 1.25, "context_window": 128000}]`, prices in USD per million tokens, all optional, and the context size in tokens. |
-| `DUCKTORY_DATA_DIR` | The agent's data folder, one per Workbench. It keeps its sessions in `sessions` below it. |
+| `DUCKTORY_DATA_DIR` | The agent's data folder, one per Workbench. It keeps its sessions in `sessions` below it, and what version 2 replays in `history`. |
 | `DUCKTORY_MAX_MODEL_CALLS` | Model calls allowed in one Turn. |
 | `DUCKTORY_TURN_TIMEOUT_SECONDS` | Seconds allowed for one Turn. |
 
