@@ -7,7 +7,6 @@ use futures_util::{Stream, StreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, Interval};
 
-pub const CWD: &str = "/workspace";
 pub const COLUMNS: u16 = 120;
 pub const ROWS: u16 = 30;
 
@@ -63,6 +62,7 @@ pub trait Runner: Send + Sync {
     async fn run(
         &self,
         command: Vec<String>,
+        cwd: String,
         stdin: Option<Vec<u8>>,
         within: Duration,
     ) -> Result<Output, String>;
@@ -311,13 +311,14 @@ impl Container {
     async fn exec(
         &self,
         command: Vec<String>,
+        cwd: String,
         stdin: Option<Vec<u8>>,
         within: Duration,
     ) -> Result<Output, String> {
         let tag = new_tag();
         let exec = Exec {
             command,
-            cwd: CWD.into(),
+            cwd,
             tag: tag.clone(),
             input: stdin.is_some(),
             pty: false,
@@ -370,10 +371,11 @@ impl Runner for Container {
     async fn run(
         &self,
         command: Vec<String>,
+        cwd: String,
         stdin: Option<Vec<u8>>,
         within: Duration,
     ) -> Result<Output, String> {
-        self.exec(command, stdin, within).await
+        self.exec(command, cwd, stdin, within).await
     }
 }
 

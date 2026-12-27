@@ -19,6 +19,7 @@ use crate::{
 };
 
 const FOLDER: &str = "/tmp/ducktory/tasks";
+const ROOT: &str = "/";
 const DEFAULT_SECONDS: u64 = 120;
 const BEFORE_A_PROMPT_MOVES_IT: Duration = Duration::from_secs(1);
 const ENDS_WITHIN: Duration = Duration::from_secs(5);
@@ -383,7 +384,7 @@ impl Tasks {
         }
     }
 
-    fn cwd(&self) -> Result<String, String> {
+    pub fn cwd(&self) -> Result<String, String> {
         let open = self.open.lock().unwrap();
         Ok(open.as_ref().ok_or("No session is open.")?.cwd.clone())
     }
@@ -473,7 +474,10 @@ impl Tasks {
             .chain(arguments)
             .map(|part| part.to_string())
             .collect();
-        let output = self.container.run(command, stdin, FILES_WITHIN).await?;
+        let output = self
+            .container
+            .run(command, ROOT.into(), stdin, FILES_WITHIN)
+            .await?;
         if output.exit_code != Some(0) {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned());
         }

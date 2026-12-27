@@ -55,9 +55,10 @@ impl Workbench {
         stdin: Option<Vec<u8>>,
     ) -> Result<Output, ToolError> {
         let command = command.iter().map(|s| s.to_string()).collect();
+        let cwd = self.tasks.cwd().map_err(ToolError::msg)?;
         let running = self
             .container
-            .run(command, stdin, Duration::from_secs(SECONDS));
+            .run(command, cwd, stdin, Duration::from_secs(SECONDS));
         tokio::select! {
             output = running => output.map_err(ToolError::msg),
             _ = cancel.cancelled() => Err(ToolError::msg("cancelled; the command was killed")),
@@ -207,7 +208,7 @@ impl Workbench {
         Ok(self.tasks.list())
     }
 
-    /// Read a file of the Workbench as UTF-8 text, from byte offset (default 0) for at most length bytes (default 131072, at most 524288). A relative path starts in /workspace. When the file has more, the answer says so and where to continue.
+    /// Read a file of the Workbench as UTF-8 text, from byte offset (default 0) for at most length bytes (default 131072, at most 524288). A relative path starts in the session's directory. When the file has more, the answer says so and where to continue.
     #[tool]
     pub async fn read(
         &self,
@@ -220,7 +221,7 @@ impl Workbench {
             .await
     }
 
-    /// Write a file of the Workbench from UTF-8 text, replacing it and making missing directories. A relative path starts in /workspace.
+    /// Write a file of the Workbench from UTF-8 text, replacing it and making missing directories. A relative path starts in the session's directory.
     #[tool]
     pub async fn write(
         &self,
@@ -240,7 +241,7 @@ mod tests {
     use std::sync::Mutex;
     use strands::CancelHandle;
 
-    type Call = (Vec<String>, Option<Vec<u8>>, Duration);
+    type Call = (Vec<String>, String, Option<Vec<u8>>);
 
     #[derive(Default)]
     struct Fake {
@@ -253,16 +254,19 @@ mod tests {
         async fn run(
             &self,
             command: Vec<String>,
+            cwd: String,
             stdin: Option<Vec<u8>>,
-            within: Duration,
+            _: Duration,
         ) -> Result<Output, String> {
-            self.calls.lock().unwrap().push((command, stdin, within));
+            self.calls.lock().unwrap().push((command, cwd, stdin));
             Ok(self.answer.lock().unwrap().clone())
         }
     }
 
     fn tasks() -> Arc<Tasks> {
-        Tasks::new(Arc::new(Container::connect("none".into()).unwrap()))
+        let tasks = Tasks::new(Arc::new(Container::connect("none".into()).unwrap()));
+        tasks.open("/home/me".into(), Box::new(|_| ()));
+        tasks
     }
 
     fn bench(answer: Output) -> (Workbench, Arc<Fake>) {
@@ -305,6 +309,7 @@ mod tests {
         {
             let calls = fake.calls.lock().unwrap();
             assert_eq!(calls[0].0[3..], ["sh", "a/b.txt", "10", "5"]);
+            assert_eq!(calls[0].1, "/home/me");
         }
         *fake.answer.lock().unwrap() = done("5\nhello", "", 0);
         assert_eq!(
@@ -340,7 +345,8 @@ mod tests {
         );
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls[0].0[3..], ["sh", "dir/f.txt"]);
-        assert_eq!(calls[0].1.as_deref(), Some(content.as_bytes()));
+        assert_eq!(calls[0].1, "/home/me");
+        assert_eq!(calls[0].2.as_deref(), Some(content.as_bytes()));
         assert!(!calls[0].0[2].contains("f.txt"));
     }
 
@@ -367,6 +373,7 @@ mod tests {
         async fn run(
             &self,
             _: Vec<String>,
+            _: String,
             _: Option<Vec<u8>>,
             _: Duration,
         ) -> Result<Output, String> {

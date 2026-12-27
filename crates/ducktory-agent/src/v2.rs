@@ -28,13 +28,14 @@ use std::{
 use tokio::sync::{Mutex, watch};
 
 use crate::{
-    container::CWD,
     outbox::Outbox,
     session,
     settings::Settings,
     tasks::{Change, Tasks},
     turn::{self, Ended, Limit, MODEL_OPTION, Meter, Phase, Session, Shared, Steer},
 };
+
+const CWD: &str = "/workspace";
 
 struct Waiting {
     content: Vec<ContentBlock>,

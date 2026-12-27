@@ -1108,6 +1108,28 @@ mod docker {
 
     #[tokio::test]
     #[ignore = "needs Docker"]
+    async fn a_task_that_ended_before_a_cancel_puts_the_agent_to_work_after_it() {
+        let (_docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            shell(json!({"cmd": "sleep 1", "bg": true})),
+            shell(json!({"cmd": "sleep 310"})),
+            text_reply("seen", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        let idle = client.prompt_and_cancel("go", Duration::from_secs(4)).await;
+        assert_eq!(idle["stopReason"], "cancelled", "{idle}");
+        assert_eq!(until_idle(&mut client).await["stopReason"], "end_turn");
+        assert!(
+            last_message(&model, 2)
+                .to_string()
+                .contains("<background-task id=")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
     async fn a_command_outlives_the_turn_timeout_and_a_new_agent_numbers_its_tasks_after_the_old() {
         let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![

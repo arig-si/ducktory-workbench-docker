@@ -6,10 +6,10 @@ The agent declares `capabilities.session.systemPrompt` and `capabilities.session
 
 ## Tools
 
-The agent's own tools act in the Workbench's container, through the Docker API (`DOCKER_HOST` is honored), with `/workspace` as the working directory:
+The agent's own tools act in the Workbench's container, through the Docker API (`DOCKER_HOST` is honored). They work in the session's `cwd`, and a relative path starts there:
 
-- `shell({cmd, cwd?, timeout_sec?, bg?, pty?})` runs `sh -c` and answers with what the command wrote, stdout and stderr together, and a non-zero exit code. `cwd` defaults to the session's `cwd`.
-- `write_stdin({task_id, data? | data_file?, close?})` writes to the input of a task: `data` as it is, or the bytes of `data_file`, a file in the Workbench; a relative path starts in the session's `cwd`. `close: true` closes the input after the write, so a program that reads to the end of its input finishes; with `data: ""` it only closes.
+- `shell({cmd, cwd?, timeout_sec?, bg?, pty?})` runs `sh -c` and answers with what the command wrote, stdout and stderr together, and a non-zero exit code.
+- `write_stdin({task_id, data? | data_file?, close?})` writes to the input of a task: `data` as it is, or the bytes of `data_file`, a file in the Workbench. `close: true` closes the input after the write, so a program that reads to the end of its input finishes; with `data: ""` it only closes.
 - `task_stop({task_id, force?})` sends the task's processes `TERM`, waits up to 5 seconds and says whether the task ended and how many of its processes still run; `force: true` sends `KILL`. It also reaches the processes that an ended task left behind.
 - `task_list({})` lists every task, newest first, with its state, exit code, output file and command.
 - `read(path, offset?, length?)` returns a window of a UTF-8 file (default 128 KiB from byte 0, at most 512 KiB), and says where to continue when the file has more.
@@ -19,7 +19,7 @@ The agent's own tools act in the Workbench's container, through the Docker API (
 
 Every command is a task, and its output goes to `/tmp/ducktory/tasks/<id>.log` in the Workbench. With `bg: true` the answer comes at once, with the task's id and that path. A foreground call waits for its task. The command moves to the background, still running, when `timeout_sec` passes (default 120), when a prompt arrives (once the command has run for a second), or when the Turn's own time is up. The call then answers with what the command wrote so far.
 
-When a background task ends, the model reads `<background-task id="3" exit-code="0" output="/tmp/ducktory/tasks/3.log"/>` before its next request. If the agent is idle, it starts working on this by itself.
+When a background task ends, the model reads `<background-task id="3" exit-code="0" output="/tmp/ducktory/tasks/3.log"/>` before its next request. If the agent is idle, it starts working on this by itself, also when its last work ended with a cancel, a limit or an error.
 
 Nothing ends a command by time. `session/cancel` kills a foreground command and leaves background tasks running; `session/close` kills them all. A task ends when its command does: a process the command left behind with `&` is not followed, but `task_stop` and `session/close` still end it. When the agent's process ends, its commands keep running in the Workbench. A new process does not know them, and numbers its own tasks after them.
 
