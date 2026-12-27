@@ -327,7 +327,7 @@ async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
     )
     .await;
     let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": 1, "clientCapabilities": {}}});
+        "params": {"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": {}}});
     conn.notify(
         "agent/message",
         json!({"workbenchId": "wb_1", "seq": 1, "message": initialize.to_string()}),
@@ -338,8 +338,9 @@ async fn the_claude_code_adapter_in_a_workbench_declares_acp_mcp_servers() {
     let answer: serde_json::Value =
         serde_json::from_str(reply["params"]["message"].as_str().unwrap()).unwrap();
     assert_eq!(answer["id"], 0);
-    assert_eq!(
-        answer["result"]["agentCapabilities"]["mcpCapabilities"]["acp"], true,
+    assert_eq!(answer["result"]["protocolVersion"], 2, "{answer}");
+    assert!(
+        answer["result"]["capabilities"]["session"]["mcp"]["acp"].is_object(),
         "{answer}"
     );
     conn.call("workbench/destroy", json!({"workbenchId": "wb_1"}))
