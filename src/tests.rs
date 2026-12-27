@@ -922,6 +922,102 @@ async fn a_failed_transfer_says_why_without_the_address() {
     assert!(docker.files.lock().unwrap().is_empty());
 }
 
+fn read_params(to: &str) -> serde_json::Value {
+    json!({"workbenchId": "wb_1", "path": "candidates/a.jpg", "to": to, "timeoutMs": 20_000})
+}
+
+#[tokio::test]
+async fn a_file_is_sent_from_the_workbench_without_the_token() {
+    let docker = Arc::new(FakeDocker::default());
+    let (server, files, _task, _dir) =
+        start_with_files("file-read", docker.clone(), "alpine:3").await;
+    let mut conn = server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let body = vec![0, 159, 146, 150, 255];
+    docker
+        .readable
+        .lock()
+        .unwrap()
+        .insert("candidates/a.jpg".into(), body.clone());
+
+    let to = files.file_url("/a.jpg?signature=abc");
+    let (answer, (request, sent)) = tokio::join!(
+        conn.call("file/read", read_params(&to)),
+        files.receive(http_answer("200 OK", 0, b""))
+    );
+    assert_eq!(answer["result"], json!({"bytes": 5}), "{answer}");
+    assert!(
+        request.starts_with("PUT /a.jpg?signature=abc HTTP/1.1"),
+        "{request}"
+    );
+    assert!(!request.contains("s3cret") && !request.to_lowercase().contains("authorization"));
+    assert_eq!(sent, body);
+}
+
+#[tokio::test]
+async fn a_failed_file_read_says_why_without_the_address() {
+    let docker = Arc::new(FakeDocker::default());
+    let (server, files, _task, _dir) =
+        start_with_files("file-read-failed", docker.clone(), "alpine:3").await;
+    let mut conn = server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+    let to = files.file_url("/a.jpg?signature=abc");
+
+    let missing = conn.call("file/read", read_params(&to)).await;
+    assert_eq!(
+        missing["error"],
+        json!({"code": -32008, "message": "Transfer failed", "data": "candidates/a.jpg is not a file"})
+    );
+
+    docker
+        .readable
+        .lock()
+        .unwrap()
+        .insert("candidates/a.jpg".into(), vec![1, 2, 3]);
+    let (refused, _) = tokio::join!(
+        conn.call("file/read", read_params(&to)),
+        files.receive(http_answer("403 Forbidden", 0, b""))
+    );
+    assert_eq!(
+        refused["error"]["data"],
+        "the address answered 403 Forbidden"
+    );
+
+    drop(files);
+    let unreachable = conn.call("file/read", read_params(&to)).await;
+    assert_eq!(unreachable["error"]["code"], -32008, "{unreachable}");
+    assert!(
+        !unreachable.to_string().contains("signature"),
+        "{unreachable}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_read_refuses_unfit_params_and_an_unknown_workbench() {
+    let run = start("file-read-refused", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    ready_workbench(&mut conn).await;
+
+    for (name, value) in [
+        ("path", json!("")),
+        ("to", json!("/files/7")),
+        ("to", json!(null)),
+        ("timeoutMs", json!(0)),
+    ] {
+        let mut params = read_params("https://files.example/a.jpg");
+        params[name] = value;
+        let answer = conn.call("file/read", params.clone()).await;
+        assert_eq!(answer["error"]["code"], -32602, "{params}");
+    }
+    let mut params = read_params("https://files.example/a.jpg");
+    params["workbenchId"] = json!("nope");
+    let answer = conn.call("file/read", params).await;
+    assert_eq!(answer["error"]["code"], -32004);
+}
+
 #[tokio::test]
 async fn a_file_write_refuses_unfit_params_and_an_unknown_workbench() {
     let run = start("file-refused", "t").await;
