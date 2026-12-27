@@ -3,12 +3,13 @@ use agent_client_protocol::{
     v2::{
         ConnectionTo,
         schema::{
-            AgentMessage, ContentBlock, ContentChunk, Cost, IdempotencyKey, IdleStateUpdate,
-            McpRequestId, McpServerAcpId, MessageId, MessageMcpRequest, MessageMcpResponse,
-            PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanItems, PlanUpdate,
-            PlanUpdateContent, ReplayComplete, RunningStateUpdate, SessionId, SessionUpdate,
-            StateUpdate, StopReason, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-            ToolKind, UpdateSessionNotification, UsageUpdate, UserMessage,
+            AgentMessage, BackgroundTerminal, BackgroundWork, ContentBlock, ContentChunk, Cost,
+            IdempotencyKey, IdleStateUpdate, McpRequestId, McpServerAcpId, MessageId,
+            MessageMcpRequest, MessageMcpResponse, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+            PlanItems, PlanUpdate, PlanUpdateContent, ReplayComplete, RunningStateUpdate,
+            SessionId, SessionUpdate, StateUpdate, StopReason, TerminalExitStatus, TerminalId,
+            TerminalUpdate, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
+            UpdateSessionNotification, UsageUpdate, UserMessage,
         },
     },
 };
@@ -40,6 +41,26 @@ struct Live {
     message: Option<(MessageId, String)>,
     tools: Vec<ToolCallId>,
     running: bool,
+    background: Vec<(TerminalId, String)>,
+}
+
+impl Live {
+    fn state(&self, stop_reason: Option<StopReason>) -> SessionUpdate {
+        let background: Vec<BackgroundWork> = self
+            .background
+            .iter()
+            .map(|(id, _)| BackgroundWork::Terminal(BackgroundTerminal::new(id.clone())))
+            .collect();
+        SessionUpdate::StateUpdate(if self.running {
+            StateUpdate::Running(RunningStateUpdate::new().background(background))
+        } else {
+            StateUpdate::Idle(
+                IdleStateUpdate::new()
+                    .stop_reason(stop_reason)
+                    .background(background),
+            )
+        })
+    }
 }
 
 pub struct Outbox {
@@ -51,7 +72,7 @@ pub struct Outbox {
 
 fn kind(tool: &str) -> ToolKind {
     match tool {
-        "shell" => ToolKind::Execute,
+        "shell" | "write_stdin" | "task_stop" => ToolKind::Execute,
         "read" => ToolKind::Read,
         "write" => ToolKind::Edit,
         "todo_write" => ToolKind::Think,
@@ -98,14 +119,8 @@ fn ended(id: ToolCallId, status: ToolCallStatus) -> SessionUpdate {
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id).status(status))
 }
 
-fn running() -> SessionUpdate {
-    SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new()))
-}
-
-fn idle(stop_reason: Option<StopReason>) -> SessionUpdate {
-    SessionUpdate::StateUpdate(StateUpdate::Idle(
-        IdleStateUpdate::new().stop_reason(stop_reason),
-    ))
+fn terminal(id: TerminalId, command: String) -> SessionUpdate {
+    SessionUpdate::TerminalUpdate(TerminalUpdate::new(id).command(command))
 }
 
 impl Outbox {
@@ -170,7 +185,7 @@ impl Outbox {
     pub fn running(&self) -> Result<(), Error> {
         let mut live = self.live.lock().unwrap();
         live.running = true;
-        self.send(running())
+        self.send(live.state(None))
     }
 
     pub fn finish(&self, stop_reason: StopReason) -> Result<(), Error> {
@@ -185,7 +200,25 @@ impl Outbox {
             self.keep(ended(id, status.clone()))?;
         }
         live.running = false;
-        self.send(idle(Some(stop_reason)))
+        self.send(live.state(Some(stop_reason)))
+    }
+
+    pub fn backgrounded(&self, id: String, command: String) -> Result<(), Error> {
+        let mut live = self.live.lock().unwrap();
+        let id = TerminalId::new(id);
+        live.background.push((id.clone(), command.clone()));
+        self.send(terminal(id, command))?;
+        self.send(live.state(None))
+    }
+
+    pub fn ended(&self, id: String, exit_code: Option<i64>) -> Result<(), Error> {
+        let mut live = self.live.lock().unwrap();
+        let id = TerminalId::new(id);
+        live.background.retain(|(running, _)| running != &id);
+        self.send(SessionUpdate::TerminalUpdate(
+            TerminalUpdate::new(id).exit_status(TerminalExitStatus::new().exit_code(exit_code)),
+        ))?;
+        self.send(live.state(None))
     }
 
     pub fn synchronize(&self, replay: bool) -> Result<(), Error> {
@@ -204,7 +237,10 @@ impl Outbox {
             }
             self.send(SessionUpdate::ReplayComplete(ReplayComplete::new()))?;
         }
-        self.send(if live.running { running() } else { idle(None) })
+        for (id, command) in &live.background {
+            self.send(terminal(id.clone(), command.clone()))?;
+        }
+        self.send(live.state(None))
     }
 }
 

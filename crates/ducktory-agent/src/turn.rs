@@ -402,6 +402,7 @@ async fn invoke<W: Wire>(
             },
             _ = &mut deadline, if stopping.is_none() => {
                 stopping = Some(Stop::TimedOut);
+                shared.bench.tasks.move_all_to_background();
                 give_up = Some(tokio::time::Instant::now() + STOP_GRACE);
                 cancel.cancel(CancelOptions::builder().message("The Turn took too long").build());
             }

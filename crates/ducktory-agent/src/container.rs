@@ -1,18 +1,23 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::{pin::Pin, time::Duration};
 
 use async_trait::async_trait;
 use bollard::container::LogOutput;
-use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
-use tokio::time::Instant;
+use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
+use futures_util::{Stream, StreamExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::time::{Instant, Interval};
+
+pub const CWD: &str = "/workspace";
+pub const COLUMNS: u16 = 120;
+pub const ROWS: u16 = 30;
 
 const HEAD: usize = 64 * 1024;
 const TAIL: usize = 64 * 1024;
 const POLL: Duration = Duration::from_millis(100);
 const AFTER_EXIT: Duration = Duration::from_millis(300);
 const EXIT_CODE_WITHIN: Duration = Duration::from_secs(3);
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
 const TAG_VARIABLE: &str = "DUCKTORY_EXEC";
 static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 
@@ -89,20 +94,35 @@ impl Drop for KillOnDrop {
         );
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = kill_tagged(&docker, &container, &tag).await;
+                let _ = signal_tagged(&docker, &container, &tag, Signal::Kill).await;
             });
         }
     }
 }
 
-const KILL_SCRIPT: &str = "for p in /proc/[0-9]*; do pid=${p#/proc/}; [ \"$pid\" = \"$$\" ] && continue; if tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx \"DUCKTORY_EXEC=$1\"; then kill -9 \"$pid\" 2>/dev/null; fi; done";
+#[derive(Clone, Copy)]
+pub enum Signal {
+    Term,
+    Kill,
+}
 
-async fn kill_tagged(docker: &bollard::Docker, container: &str, tag: &str) -> Result<(), String> {
+const SIGNAL_SCRIPT: &str = "for p in /proc/[0-9]*; do pid=${p#/proc/}; [ \"$pid\" = \"$$\" ] && continue; if tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx \"DUCKTORY_EXEC=$1\"; then kill -\"$2\" \"$pid\" 2>/dev/null; fi; done";
+
+async fn signal_tagged(
+    docker: &bollard::Docker,
+    container: &str,
+    tag: &str,
+    signal: Signal,
+) -> Result<(), String> {
+    let signal = match signal {
+        Signal::Term => "TERM",
+        Signal::Kill => "KILL",
+    };
     let options = CreateExecOptions {
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         cmd: Some(
-            ["sh", "-c", KILL_SCRIPT, "sh", tag]
+            ["sh", "-c", SIGNAL_SCRIPT, "sh", tag, signal]
                 .map(String::from)
                 .to_vec(),
         ),
@@ -122,27 +142,160 @@ async fn kill_tagged(docker: &bollard::Docker, container: &str, tag: &str) -> Re
     Ok(())
 }
 
+pub struct Exec {
+    pub command: Vec<String>,
+    pub tag: String,
+    pub input: bool,
+    pub pty: bool,
+    pub poll: Duration,
+}
+
+pub type Input = Pin<Box<dyn AsyncWrite + Send>>;
+
+pub struct Attached {
+    docker: bollard::Docker,
+    exec_id: String,
+    output: Pin<Box<dyn Stream<Item = Result<LogOutput, bollard::errors::Error>> + Send>>,
+    tick: Interval,
+    ended_at: Option<Instant>,
+}
+
+impl Attached {
+    pub async fn next(&mut self) -> Option<Result<LogOutput, String>> {
+        loop {
+            tokio::select! {
+                frame = self.output.next() => return frame.map(|f| f.map_err(|e| e.to_string())),
+                _ = self.tick.tick() => match self.ended_at {
+                    Some(at) if at.elapsed() >= AFTER_EXIT => return None,
+                    Some(_) => {}
+                    None => {
+                        if self.exited().await.is_some() {
+                            self.ended_at = Some(Instant::now());
+                            self.tick = tokio::time::interval(POLL);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn exited(&mut self) -> Option<Option<i64>> {
+        match self.docker.inspect_exec(&self.exec_id).await {
+            Ok(inspected) => (inspected.running == Some(false)).then_some(inspected.exit_code),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404 | 409,
+                ..
+            }) => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    pub async fn exit_code(&mut self) -> Option<i64> {
+        let mut wait = POLL;
+        loop {
+            if let Some(code) = self.exited().await {
+                return code;
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(LONGEST_WAIT);
+        }
+    }
+}
+
+pub fn new_tag() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_TAG.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 impl Container {
     pub fn connect(id: String) -> Result<Container, String> {
         let docker = bollard::Docker::connect_with_local_defaults().map_err(|e| e.to_string())?;
         Ok(Container { docker, id })
     }
 
-    async fn exit_code(&self, exec_id: &str) -> Option<i64> {
-        let until = Instant::now() + EXIT_CODE_WITHIN;
-        loop {
-            match self.docker.inspect_exec(exec_id).await {
-                Ok(inspected) if inspected.running == Some(false) => return inspected.exit_code,
-                Ok(_) if Instant::now() < until => tokio::time::sleep(POLL).await,
-                _ => return None,
+    pub async fn signal(&self, tag: &str, signal: Signal) -> Result<(), String> {
+        signal_tagged(&self.docker, &self.id, tag, signal).await
+    }
+
+    pub async fn attach(&self, exec: Exec) -> Result<(Attached, Input), String> {
+        let options = CreateExecOptions {
+            attach_stdin: Some(exec.input),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            tty: Some(exec.pty),
+            working_dir: Some(CWD.to_string()),
+            env: Some(vec![format!("{TAG_VARIABLE}={}", exec.tag)]),
+            cmd: Some(exec.command),
+            ..Default::default()
+        };
+        let exec_id = self
+            .docker
+            .create_exec(&self.id, options)
+            .await
+            .map_err(|e| e.to_string())?
+            .id;
+        let start = StartExecOptions {
+            detach: false,
+            tty: exec.pty,
+            output_capacity: None,
+        };
+        let StartExecResults::Attached { output, input } = self
+            .docker
+            .start_exec(&exec_id, Some(start))
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("Docker did not attach to the process".into());
+        };
+        if exec.pty {
+            let size = ResizeExecOptions {
+                height: ROWS,
+                width: COLUMNS,
+            };
+            let _ = self.docker.resize_exec(&exec_id, size).await;
+        }
+        let attached = Attached {
+            docker: self.docker.clone(),
+            exec_id,
+            output,
+            tick: tokio::time::interval(exec.poll),
+            ended_at: None,
+        };
+        Ok((attached, input))
+    }
+
+    pub async fn file(&self, path: &str) -> Result<Vec<u8>, String> {
+        let exec = Exec {
+            command: ["cat", "--", path].map(String::from).to_vec(),
+            tag: new_tag(),
+            input: false,
+            pty: false,
+            poll: POLL,
+        };
+        let _guard = self.kill_on_drop(&exec.tag);
+        let (mut attached, _input) = self.attach(exec).await?;
+        let (mut bytes, mut error) = (Vec::new(), Vec::new());
+        while let Some(frame) = attached.next().await {
+            match frame? {
+                LogOutput::StdOut { message } => bytes.extend_from_slice(&message),
+                other => error.extend_from_slice(&other.into_bytes()),
             }
+        }
+        match attached.exit_code().await {
+            Some(0) => Ok(bytes),
+            _ => Err(String::from_utf8_lossy(&error).trim_end().to_string()),
         }
     }
 
-    async fn running(&self, exec_id: &str) -> bool {
-        match self.docker.inspect_exec(exec_id).await {
-            Ok(inspected) => inspected.running != Some(false),
-            Err(_) => true,
+    fn kill_on_drop(&self, tag: &str) -> KillOnDrop {
+        KillOnDrop {
+            docker: self.docker.clone(),
+            container: self.id.clone(),
+            tag: tag.to_string(),
+            armed: true,
         }
     }
 
@@ -152,48 +305,16 @@ impl Container {
         stdin: Option<Vec<u8>>,
         within: Duration,
     ) -> Result<Output, String> {
-        let tag = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT_TAG.fetch_add(1, Ordering::Relaxed)
-        );
-        let options = CreateExecOptions {
-            attach_stdin: Some(stdin.is_some()),
-            attach_stdout: Some(true),
-            attach_stderr: Some(true),
-            tty: Some(false),
-            working_dir: Some("/workspace".to_string()),
-            env: Some(vec![format!("{TAG_VARIABLE}={tag}")]),
-            cmd: Some(command),
-            ..Default::default()
-        };
-        let created = self
-            .docker
-            .create_exec(&self.id, options)
-            .await
-            .map_err(|e| e.to_string())?;
-        let start = StartExecOptions {
-            detach: false,
-            tty: false,
-            output_capacity: None,
-        };
-        let StartExecResults::Attached {
-            mut output,
-            mut input,
-        } = self
-            .docker
-            .start_exec(&created.id, Some(start))
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Err("Docker did not attach to the process".into());
-        };
-        let mut guard = KillOnDrop {
-            docker: self.docker.clone(),
-            container: self.id.clone(),
+        let tag = new_tag();
+        let exec = Exec {
+            command,
             tag: tag.clone(),
-            armed: true,
+            input: stdin.is_some(),
+            pty: false,
+            poll: POLL,
         };
+        let (mut attached, mut input) = self.attach(exec).await?;
+        let mut guard = self.kill_on_drop(&tag);
         let writer = tokio::spawn(async move {
             if let Some(bytes) = stdin {
                 input.write_all(&bytes).await.map_err(|e| e.to_string())?;
@@ -203,40 +324,23 @@ impl Container {
         let deadline = Instant::now() + within;
         let mut stdout = Captured::default();
         let mut stderr = Captured::default();
-        let mut timed_out = false;
-        let mut ended_at: Option<Instant> = None;
-        let mut tick = tokio::time::interval(POLL);
-        loop {
-            tokio::select! {
-                frame = output.next() => match frame {
-                    None => break,
-                    Some(Ok(LogOutput::StdOut { message })) => stdout.push(&message),
-                    Some(Ok(LogOutput::StdErr { message })) => stderr.push(&message),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return Err(e.to_string()),
-                },
-                _ = tick.tick() => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        break;
-                    }
-                    match ended_at {
-                        Some(at) if at.elapsed() >= AFTER_EXIT => break,
-                        Some(_) => {}
-                        None => {
-                            if !self.running(&created.id).await {
-                                ended_at = Some(Instant::now());
-                            }
-                        }
-                    }
-                }
+        let timed_out = loop {
+            match tokio::time::timeout_at(deadline, attached.next()).await {
+                Err(_) => break true,
+                Ok(None) => break false,
+                Ok(Some(Err(e))) => return Err(e),
+                Ok(Some(Ok(LogOutput::StdOut { message }))) => stdout.push(&message),
+                Ok(Some(Ok(LogOutput::StdErr { message }))) => stderr.push(&message),
+                Ok(Some(Ok(_))) => {}
             }
-        }
+        };
         if timed_out {
-            let _ = kill_tagged(&self.docker, &self.id, &tag).await;
+            let _ = self.signal(&tag, Signal::Kill).await;
         }
         guard.armed = false;
-        let exit_code = self.exit_code(&created.id).await;
+        let exit_code = tokio::time::timeout(EXIT_CODE_WITHIN, attached.exit_code())
+            .await
+            .unwrap_or(None);
         let write_error = match tokio::time::timeout(POLL, writer).await {
             Ok(Ok(Err(e))) => Some(e),
             _ => None,
