@@ -493,7 +493,7 @@ async fn it_uses_the_mcp_server_and_the_cost_adds_up_across_calls_and_turns() {
 }
 
 #[tokio::test]
-async fn only_acp_mcp_servers_and_the_workspace_are_accepted() {
+async fn only_acp_mcp_servers_and_absolute_directories_are_accepted() {
     let model = fake_model(Vec::<Reply>::new()).await;
     let mut client = Client::start(settings(&model));
     client.call("initialize", initialize()).await;
@@ -504,10 +504,10 @@ async fn only_acp_mcp_servers_and_the_workspace_are_accepted() {
         )
         .await;
     assert_eq!(http["error"]["code"], -32602, "{http}");
-    let elsewhere = client
-        .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+    let relative = client
+        .call("session/new", json!({"cwd": "work", "mcpServers": []}))
         .await;
-    assert_eq!(elsewhere["error"]["code"], -32602, "{elsewhere}");
+    assert_eq!(relative["error"]["code"], -32602, "{relative}");
 }
 
 #[tokio::test]
@@ -1348,7 +1348,7 @@ mod docker {
 
     #[tokio::test]
     #[ignore = "needs Docker"]
-    async fn its_tools_act_in_the_container_in_workspace() {
+    async fn its_tools_act_in_the_container_in_the_sessions_directory() {
         let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![
             tool_reply(
@@ -1381,6 +1381,43 @@ mod docker {
             sh(&docker, &id, "cat /workspace/sub/b.txt").await,
             "two\nlines\n"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_missing_directory_fails_the_command_and_a_resume_moves_the_open_session() {
+        let (_docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            shell(json!({"cmd": "pwd"})),
+            call("read", json!({"path": "a.txt"})),
+            call("write", json!({"path": "a.txt", "content": "a"})),
+            text_reply("missing", 1, 1),
+            shell(json!({"cmd": "pwd"})),
+            shell(json!({"cmd": "cat", "bg": true})),
+            text_reply("moved", 1, 1),
+            call("write_stdin", json!({"task_id": "3", "data_file": "a.txt"})),
+            text_reply("missing again", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.call("initialize", initialize()).await;
+        let new = json!({"cwd": "/nope", "mcpServers": []});
+        let new = client.call("session/new", new).await;
+        client.session = new["result"]["sessionId"].as_str().unwrap().into();
+        client.prompt("go").await;
+        let moved = json!({"sessionId": client.session, "cwd": "/srv", "mcpServers": []});
+        client.call("session/resume", moved).await;
+        client.prompt("again").await;
+        let back = json!({"sessionId": client.session, "cwd": "/nope", "mcpServers": []});
+        client.call("session/resume", back).await;
+        client.prompt("and again").await;
+        for request in [1, 2, 3, 8] {
+            let result = tool_result(&model, request);
+            assert!(result.contains("/nope"), "{request}: {result}");
+            assert!(result.contains("no such file or directory"), "{result}");
+        }
+        let result = tool_result(&model, 5);
+        assert!(result.contains("/srv"), "{result}");
     }
 }
 
@@ -1936,6 +1973,46 @@ async fn a_new_process_resumes_the_session_and_replays_it_when_asked() {
     assert!(request.contains("What color?"), "{request}");
     assert!(request.contains("You are on Station S."), "{request}");
     assert_eq!(after.costs(), vec![3.0]);
+}
+
+#[tokio::test]
+async fn sessions_are_listed_with_the_directory_they_were_last_opened_in() {
+    async fn listed(client: &mut Client, params: Value) -> Vec<Value> {
+        let answer = client.call("session/list", params).await;
+        let sessions = answer["result"]["sessions"].as_array().unwrap();
+        sessions.iter().map(|s| s["cwd"].clone()).collect()
+    }
+    let dir = fresh_dir();
+    let model = fake_model(vec![text_reply("ok", 1, 1)]).await;
+    let mut before = Client::start(settings_in(&model, &dir));
+    before.open(false).await;
+    before.prompt("go").await;
+    let id = before.session.clone();
+    assert_eq!(listed(&mut before, json!({})).await, ["/workspace"]);
+    let moved = json!({"sessionId": id, "cwd": "/srv/a", "mcpServers": []});
+    let answer = before.call("session/resume", moved).await;
+    assert!(answer["result"].is_object(), "{answer}");
+    assert_eq!(listed(&mut before, json!({})).await, ["/srv/a"]);
+    before.child.kill().await.unwrap();
+
+    let mut after = Client::start(settings_in(&model, &dir));
+    after.call("initialize", initialize()).await;
+    assert_eq!(
+        listed(&mut after, json!({"cwd": "/srv/a"})).await,
+        ["/srv/a"]
+    );
+    assert!(
+        listed(&mut after, json!({"cwd": "/workspace"}))
+            .await
+            .is_empty()
+    );
+    std::fs::remove_file(dir.join("history").join(format!("{id}.cwd"))).unwrap();
+    assert!(listed(&mut after, json!({})).await.is_empty());
+    let answer = after
+        .reopen(json!({"sessionId": id, "cwd": "/srv/b", "mcpServers": []}))
+        .await;
+    assert!(answer["result"].is_object(), "{answer}");
+    assert_eq!(listed(&mut after, json!({})).await, ["/srv/b"]);
 }
 
 #[tokio::test]

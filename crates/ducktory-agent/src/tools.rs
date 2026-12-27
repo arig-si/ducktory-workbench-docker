@@ -38,6 +38,9 @@ fn failure(output: &Output) -> ToolError {
             "It was still not done after {SECONDS} seconds and was ended."
         ));
     }
+    if !output.stdout.is_empty() {
+        parts.push(text(&output.stdout));
+    }
     if !output.stderr.is_empty() {
         parts.push(format!("stderr:\n{}", text(&output.stderr)));
     }

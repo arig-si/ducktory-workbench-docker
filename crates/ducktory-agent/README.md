@@ -2,7 +2,7 @@
 
 The agent of the Ducktory Harness. The Workbench Provider runs it beside the provider, not in the container, and talks to it in ACP version 2 lines on stdin and stdout. An `initialize` with `protocolVersion` 1 is refused with `-32022` (Unsupported protocol version).
 
-The agent declares `capabilities.session.systemPrompt` and `capabilities.session.mcp.acp`, and accepts only `acp` MCP servers, with the working directory `/workspace`. It discovers each server's tools with `tools/list` and forwards `tools/call` as `mcp/message`.
+The agent declares `capabilities.session.systemPrompt` and `capabilities.session.mcp.acp`, and accepts only `acp` MCP servers. It discovers each server's tools with `tools/list` and forwards `tools/call` as `mcp/message`.
 
 ## Tools
 
@@ -62,7 +62,11 @@ The agent has Strands' `todo_write` tool, with its reminders, so the model keeps
 
 ## Sessions
 
-`session/new` answers with a session id the agent made up. A process holds one session at a time, and also answers `session/list` and `session/close`. After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in the `sessions` folder of `DUCKTORY_DATA_DIR`. In a new process `session/resume` loads that session: the history and the running cost go on where they stopped, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
+`session/new` answers with a session id the agent made up. A process holds one session at a time, and also answers `session/list` and `session/close`.
+
+A session works in the `cwd` of its `session/new` or latest `session/resume`, any absolute path in the Workbench. A `session/resume` of the open session with another `cwd` moves it from its next command on; running commands stay where they are. The agent does not check that the directory exists: if it is missing, the first command fails with Docker's error. `session/list` answers each session's own directory, and leaves out a session saved without one, which can still be resumed.
+
+After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in the `sessions` folder of `DUCKTORY_DATA_DIR`. In a new process `session/resume` loads that session: the history and the running cost go on where they stopped, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
 
 `session/resume` with `replayFrom` `{"type": "start"}` replays the session from the `history` folder of `DUCKTORY_DATA_DIR`; without it nothing is replayed. A `session/resume` of the open session that changes its MCP servers or system prompt applies from the next work, and waiting prompts wait for it.
 
@@ -91,7 +95,7 @@ What a failed Turn did stays in the history, followed by the error, so the model
 | `DUCKTORY_BASE_URL` | The OpenAI-compatible API, version included. |
 | `DUCKTORY_API` | `responses` (default) or `chat`. |
 | `DUCKTORY_MODELS` | JSON: `[{"id": "...", "input": 1.0, "output": 2.0, "cached_read": 0.1, "cached_write": 1.25, "context_window": 128000}]`, prices in USD per million tokens, all optional, and the context size in tokens. |
-| `DUCKTORY_DATA_DIR` | The agent's data folder, one per Workbench. It keeps its sessions in `sessions` below it, and what `session/resume` replays in `history`. |
+| `DUCKTORY_DATA_DIR` | The agent's data folder, one per Workbench. It keeps its sessions in `sessions` below it, and what `session/resume` replays, with each session's directory, in `history`. |
 | `DUCKTORY_MAX_MODEL_CALLS` | Model calls allowed in one Turn. |
 | `DUCKTORY_TURN_TIMEOUT_SECONDS` | Seconds allowed for one Turn. |
 

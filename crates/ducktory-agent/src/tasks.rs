@@ -384,6 +384,12 @@ impl Tasks {
         }
     }
 
+    pub fn set_cwd(&self, cwd: String) {
+        if let Some(open) = self.open.lock().unwrap().as_mut() {
+            open.cwd = cwd;
+        }
+    }
+
     pub fn cwd(&self) -> Result<String, String> {
         let open = self.open.lock().unwrap();
         Ok(open.as_ref().ok_or("No session is open.")?.cwd.clone())
@@ -546,7 +552,15 @@ impl Tasks {
 
     async fn follow(&self, task: &Task, mut attached: Attached, screen: Option<Screen>) {
         match screen {
-            None => while let Some(Ok(_)) = attached.next().await {},
+            None => {
+                let mut not_started = Vec::new();
+                while let Some(Ok(frame)) = attached.next().await {
+                    not_started.extend_from_slice(&frame.into_bytes());
+                }
+                if !not_started.is_empty() {
+                    self.write_output(task, 0, not_started).await;
+                }
+            }
             Some(screen) => self.draw_until_the_end(task, &mut attached, screen).await,
         }
         let exit_code = attached.exit_code().await;
@@ -578,12 +592,15 @@ impl Tasks {
     async fn draw(&self, task: &Task, screen: &mut Screen, settled: &mut usize) {
         let lines = screen.take_settled();
         let text = format!("{lines}{}", screen.shown());
-        let from = settled.to_string();
+        let from = *settled;
         *settled += lines.len();
-        let drawn = self
-            .script(DRAW, &[&task.output, &from], Some(text.into_bytes()))
-            .await;
-        if let Err(e) = drawn {
+        self.write_output(task, from, text.into_bytes()).await;
+    }
+
+    async fn write_output(&self, task: &Task, from: usize, bytes: Vec<u8>) {
+        let from = from.to_string();
+        let written = self.script(DRAW, &[&task.output, &from], Some(bytes)).await;
+        if let Err(e) = written {
             eprintln!("The output of task {} cannot be written: {e}", task.id);
         }
     }
