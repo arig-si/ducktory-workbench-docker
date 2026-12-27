@@ -165,7 +165,7 @@ impl Workbench {
         answer.map_err(ToolError::msg)
     }
 
-    /// Write to the input of a running task that was started with bg or pty. Give exactly one of data, the text to write, and data_file, the path of a file in the Workbench whose bytes are written, for a secret or a long input; a relative path starts in the session's directory. Nothing is added: end a line with \n, or press Enter on a terminal with \r. On a terminal, keys are their characters, such as \u0003 for Ctrl-C and \u001b[A for the up arrow. What the program answers is in the task's output file.
+    /// Write to the input of a running task that was started with bg or pty. Give exactly one of data, the text to write, and data_file, the path of a file in the Workbench whose bytes are written, for a secret or a long input; a relative path starts in the session's directory. close: true closes the program's input after the write, for a program that reads to the end of its input; with data "" it only closes. A closed input cannot be written to again. Nothing is added: end a line with \n, or press Enter on a terminal with \r. On a terminal, keys are their characters, such as \u0003 for Ctrl-C and \u001b[A for the up arrow; its input cannot be closed, so write \u0004 (Ctrl-D) at the start of a line instead of close. What the program answers is in the task's output file.
     #[tool]
     pub async fn write_stdin(
         &self,
@@ -173,9 +173,16 @@ impl Workbench {
         task_id: String,
         data: Option<String>,
         data_file: Option<String>,
+        close: Option<bool>,
     ) -> Result<String, ToolError> {
         self.tasks
-            .write_stdin(ctx.cancel_signal(), &task_id, data, data_file)
+            .write_stdin(
+                ctx.cancel_signal(),
+                &task_id,
+                data,
+                data_file,
+                close.unwrap_or(false),
+            )
             .await
             .map_err(ToolError::msg)
     }

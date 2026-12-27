@@ -55,6 +55,7 @@ struct Open {
 
 struct Writing {
     bytes: Vec<u8>,
+    close: bool,
     done: oneshot::Sender<Result<(), String>>,
 }
 
@@ -71,8 +72,9 @@ struct Task {
     command: String,
     output: String,
     tag: String,
+    pty: bool,
     state: watch::Sender<State>,
-    input: Option<mpsc::UnboundedSender<Writing>>,
+    input: Option<Mutex<Option<mpsc::UnboundedSender<Writing>>>>,
 }
 
 impl Task {
@@ -92,10 +94,28 @@ impl Task {
             .await;
     }
 
-    fn write(&self, bytes: Vec<u8>) -> Option<oneshot::Receiver<Result<(), String>>> {
+    fn write(
+        &self,
+        bytes: Vec<u8>,
+        close: bool,
+    ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        let id = self.id;
+        let input = self.input.as_ref().ok_or_else(|| {
+            format!("Task {id} has no input: only a command started with bg or pty has one.")
+        })?;
+        let mut input = input.lock().unwrap();
+        let writings = input
+            .as_ref()
+            .ok_or_else(|| format!("The input of task {id} is closed."))?;
         let (done, written) = oneshot::channel();
-        self.input.as_ref()?.send(Writing { bytes, done }).ok()?;
-        Some(written)
+        let writing = Writing { bytes, close, done };
+        writings
+            .send(writing)
+            .map_err(|_| format!("Task {id} has ended."))?;
+        if close {
+            *input = None;
+        }
+        Ok(written)
     }
 }
 
@@ -133,7 +153,11 @@ async fn feed_input(mut input: Input, mut writings: mpsc::UnboundedReceiver<Writ
     while let Some(writing) = writings.recv().await {
         let written = async {
             input.write_all(&writing.bytes).await?;
-            input.flush().await
+            input.flush().await?;
+            if writing.close {
+                input.shutdown().await?;
+            }
+            Ok::<(), std::io::Error>(())
         };
         let _ = writing.done.send(written.await.map_err(|e| e.to_string()));
     }
@@ -246,8 +270,14 @@ impl Tasks {
         id: &str,
         data: Option<String>,
         data_file: Option<String>,
+        close: bool,
     ) -> Result<String, String> {
         let task = self.find(id)?;
+        if close && task.pty {
+            return Err(format!(
+                "Nothing was written: task {id} runs on a terminal, whose input cannot be closed. Write \\u0004 (Ctrl-D) at the start of a line to end the input of the program that reads it."
+            ));
+        }
         let bytes = match (data, data_file) {
             (Some(data), None) => data.into_bytes(),
             (None, Some(path)) => {
@@ -263,17 +293,20 @@ impl Tasks {
             return Err(format!("Task {id} has ended with {}.", exit_code(code)));
         }
         let length = bytes.len();
-        let written = task.write(bytes).ok_or_else(|| {
-            format!("Task {id} has no input: only a command started with bg or pty has one.")
-        })?;
+        let written = task.write(bytes, close)?;
+        let (closed, then_closed) = if close {
+            (" and closed its input", ", and then its input is closed")
+        } else {
+            ("", "")
+        };
         tokio::select! {
             written = written => match written {
-                Ok(Ok(())) => Ok(format!("Wrote {length} bytes to task {id}.")),
+                Ok(Ok(())) => Ok(format!("Wrote {length} bytes to task {id}{closed}.")),
                 Ok(Err(e)) => Err(format!("Writing to task {id} failed: {e}")),
                 Err(_) => Err(format!("Task {id} has ended.")),
             },
             _ = sleep(READS_WITHIN) => Ok(format!(
-                "Task {id} has not read all {length} bytes yet; the rest is written as it reads."
+                "Task {id} has not read all {length} bytes yet; the rest is written as it reads{then_closed}."
             )),
             _ = cancel.cancelled() => Err("cancelled".into()),
         }
@@ -484,8 +517,9 @@ impl Tasks {
             command: command.cmd,
             output,
             tag,
+            pty: command.pty,
             state: watch::Sender::new(state),
-            input: takes_input.then_some(writings),
+            input: takes_input.then(|| Mutex::new(Some(writings))),
         });
         if takes_input {
             let fed = task.clone();
@@ -524,7 +558,7 @@ impl Tasks {
                     let Some(Ok(frame)) = frame else { break };
                     let answers = screen.feed(&LogOutput::into_bytes(frame));
                     if !answers.is_empty() {
-                        task.write(answers.into_bytes());
+                        let _ = task.write(answers.into_bytes(), false);
                     }
                     draw_at.get_or_insert_with(|| Instant::now() + DRAWN_EVERY);
                 }

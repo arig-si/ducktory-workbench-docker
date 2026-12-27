@@ -976,6 +976,58 @@ mod docker {
 
     #[tokio::test]
     #[ignore = "needs Docker"]
+    async fn a_program_that_reads_to_the_end_finishes_when_its_input_is_closed() {
+        let (docker, id, _gone) = workbench().await;
+        let reads_all = "cat; echo end; sleep 30";
+        let model = fake_model(vec![
+            shell(json!({"cmd": reads_all, "bg": true})),
+            call("write_stdin", json!({"task_id": "1", "data": "one\n"})),
+            call(
+                "write_stdin",
+                json!({"task_id": "1", "data": "", "close": true}),
+            ),
+            call("write_stdin", json!({"task_id": "1", "data": "two\n"})),
+            shell(json!({"cmd": "printf 'three\n' > lines"})),
+            shell(json!({"cmd": reads_all, "bg": true})),
+            call(
+                "write_stdin",
+                json!({"task_id": "3", "data_file": "lines", "close": true}),
+            ),
+            shell(json!({"cmd": "cat; echo end", "bg": true, "pty": true})),
+            call(
+                "write_stdin",
+                json!({"task_id": "4", "data": "four\r", "close": true}),
+            ),
+            call(
+                "write_stdin",
+                json!({"task_id": "4", "data": "five\r\u{4}"}),
+            ),
+            shell(json!({"cmd": "sleep 2"})),
+            text_reply("done", 1, 1),
+        ])
+        .await;
+        let mut env = settings(&model);
+        env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
+        env.push(("DUCKTORY_MAX_MODEL_CALLS", "20".into()));
+        let mut client = agent_with(env, &id);
+        client.open(false).await;
+        client.prompt("go").await;
+        assert!(tool_result(&model, 3).contains("Wrote 0 bytes to task 1 and closed its input."));
+        assert!(tool_result(&model, 4).contains("The input of task 1 is closed."));
+        assert!(tool_result(&model, 7).contains("Wrote 6 bytes to task 3 and closed its input."));
+        assert!(tool_result(&model, 9).contains("Nothing was written"));
+        for (task, output) in [
+            (1, "one\nend\n"),
+            (3, "three\nend\n"),
+            (4, "five\nfive\nend\n"),
+        ] {
+            let file = format!("cat /tmp/ducktory/tasks/{task}.log");
+            assert_eq!(sh(&docker, &id, &file).await, output);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
     async fn a_program_that_needs_a_terminal_gets_one_and_its_file_shows_the_screen() {
         let (docker, id, _gone) = workbench().await;
         let program = "[ -t 0 ] && [ -t 1 ] || exit 9; stty size; printf '\\033[31mred\\033[0m 10%%\\r'; printf 'done 100%%\\nready? '; read answer; echo \"you said $answer\"";
