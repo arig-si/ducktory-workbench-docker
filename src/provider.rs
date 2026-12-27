@@ -257,10 +257,10 @@ fn timeout_param(params: &Value) -> Result<Duration, RpcError> {
         .ok_or(RpcError::new(INVALID_PARAMS))
 }
 
-fn https_param(params: &Value, name: &str) -> Result<reqwest::Url, RpcError> {
+fn url_param(params: &Value, name: &str) -> Result<reqwest::Url, RpcError> {
     reqwest::Url::parse(&string_param(params, name)?)
         .ok()
-        .filter(|url| url.scheme() == "https")
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or(RpcError::new(INVALID_PARAMS))
 }
 
@@ -704,7 +704,7 @@ impl Provider {
     async fn write_file(&self, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "workbenchId")?;
         let path = string_param(params, "path")?;
-        let from = https_param(params, "from")?;
+        let from = url_param(params, "from")?;
         let deadline = Instant::now() + timeout_param(params)?;
         self.sync(false).await?;
         let container_id = self.ready_container(&id)?;
@@ -745,7 +745,7 @@ impl Provider {
     async fn read_file(&self, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "workbenchId")?;
         let path = string_param(params, "path")?;
-        let to = https_param(params, "to")?;
+        let to = url_param(params, "to")?;
         let deadline = Instant::now() + timeout_param(params)?;
         self.sync(false).await?;
         let container_id = self.ready_container(&id)?;

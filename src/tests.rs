@@ -1003,6 +1003,7 @@ async fn a_file_read_refuses_unfit_params_and_an_unknown_workbench() {
 
     for (name, value) in [
         ("path", json!("")),
+        ("to", json!("ftp://files.example/a.jpg")),
         ("to", json!("/files/7")),
         ("to", json!(null)),
         ("timeoutMs", json!(0)),
@@ -1028,7 +1029,7 @@ async fn a_file_write_refuses_unfit_params_and_an_unknown_workbench() {
     for (name, value) in [
         ("path", json!("")),
         ("path", json!(null)),
-        ("from", json!("http://files.example/cat.png")),
+        ("from", json!("ftp://files.example/cat.png")),
         ("from", json!("/files/7")),
         ("from", json!(null)),
         ("timeoutMs", json!(0)),
