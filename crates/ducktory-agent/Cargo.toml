@@ -11,6 +11,7 @@ agent-client-protocol = { version = "=5.5.1", features = ["stdio", "unstable_mcp
 strands = { version = "=0.1.0", default-features = false, features = ["openai"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 async-trait = "0.1.92"
+avt = "0.21.0"
 bollard = "0.22.0"
 futures-util = "0.3.34"
 serde = { version = "1", features = ["derive"] }

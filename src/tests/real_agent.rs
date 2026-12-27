@@ -219,9 +219,9 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     let engine = Arc::new(Engine::connect().unwrap());
     let _cleanup = Cleanup(engine.clone(), provider_id.clone());
     let (url, requests) = fake_model(vec![
-        tool_reply(json!({"command": "echo started; sleep 311", "timeout_seconds": 1})),
+        tool_reply(json!({"cmd": "echo started; sleep 311", "timeout_sec": 1})),
         text_reply("first done"),
-        tool_reply(json!({"command": "sleep 312"})),
+        tool_reply(json!({"cmd": "sleep 312"})),
         text_reply("third done"),
     ])
     .await;
@@ -302,14 +302,14 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     assert_eq!(first["stopReason"], "end_turn", "{first}");
     let after_timeout = requests.lock().unwrap()[1].to_string();
     assert!(
-        after_timeout.contains("started") && after_timeout.contains("killed"),
+        after_timeout.contains("started") && after_timeout.contains("in the background as task 1"),
         "{after_timeout}"
     );
     assert_eq!(
         container_output(&engine, &container, "ps | grep -c '[s]leep 311'; true")
             .await
             .trim(),
-        "0"
+        "1"
     );
 
     acp.insert("second").await;
@@ -327,14 +327,14 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     assert!(last.contains("the command was killed"), "{last}");
     assert!(last.contains("Cancelled by user"), "{last}");
     for _ in 0..30 {
-        let left = container_output(&engine, &container, "ps | grep -c '[s]leep 31'; true").await;
+        let left = container_output(&engine, &container, "ps | grep -c '[s]leep 312'; true").await;
         if left.trim() == "0" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(
-        container_output(&engine, &container, "ps | grep -c '[s]leep 31'; true")
+        container_output(&engine, &container, "ps | grep -c '[s]leep 312'; true")
             .await
             .trim(),
         "0"

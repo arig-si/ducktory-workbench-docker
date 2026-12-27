@@ -31,6 +31,7 @@ use crate::{
     outbox::Outbox,
     session,
     settings::Settings,
+    tasks::{Change, Tasks},
     turn::{self, Ended, Limit, MODEL_OPTION, Meter, Phase, Session, Shared, Steer},
 };
 
@@ -77,6 +78,7 @@ struct Harness {
 }
 
 struct Setup {
+    cwd: String,
     servers: Vec<String>,
     system_prompt: Option<String>,
 }
@@ -114,6 +116,7 @@ fn setup(
         }
     };
     Ok(Setup {
+        cwd: cwd.display().to_string(),
         servers: ids,
         system_prompt,
     })
@@ -168,36 +171,102 @@ fn insert(outbox: &Outbox, mut waiting: Waiting) -> Result<String, Error> {
     Ok(text)
 }
 
-fn next_held(
-    held: &Queue<VecDeque<Waiting>>,
-    outbox: &Outbox,
-    stale: &AtomicBool,
-    cancelled: &watch::Receiver<u64>,
-) -> Option<Result<String, Error>> {
-    let mut held = held.lock().unwrap();
-    if stale.load(Ordering::SeqCst) || cancelled.has_changed().unwrap_or(false) {
-        return None;
+fn stop_reason(failed: turn::Failed) -> StopReason {
+    match failed.limit {
+        Some(Limit::Tokens) => StopReason::MaxTokens,
+        Some(Limit::ModelCalls) => StopReason::MaxTurnRequests,
+        None => StopReason::Error(ErrorStopReason::new().error(schema::Error::from(failed.error))),
     }
-    held.pop_front().map(|waiting| insert(outbox, waiting))
 }
 
 impl Harness {
+    fn tasks(&self) -> &Arc<Tasks> {
+        &self.shared.bench.tasks
+    }
+
+    fn change_held<T>(&self, change: impl FnOnce(&mut VecDeque<Waiting>) -> T) -> T {
+        let mut held = self.held.lock().unwrap();
+        let result = change(&mut held);
+        self.tasks()
+            .prompt_waits(!held.is_empty() && !self.stale.load(Ordering::SeqCst));
+        result
+    }
+
+    fn set_stale(&self, stale: bool) -> bool {
+        self.change_held(|_| self.stale.swap(stale, Ordering::SeqCst))
+    }
+
     fn drop_held(&self) {
-        for waiting in self.held.lock().unwrap().drain(..) {
+        for waiting in self.change_held(std::mem::take) {
             waiting.answer(Err(Error::request_cancelled()));
         }
     }
 
+    fn next_prompt(
+        &self,
+        outbox: &Outbox,
+        cancelled: &watch::Receiver<u64>,
+    ) -> Option<Result<String, Error>> {
+        self.change_held(|held| {
+            if self.stale.load(Ordering::SeqCst) || cancelled.has_changed().unwrap_or(false) {
+                return None;
+            }
+            held.pop_front().map(|waiting| insert(outbox, waiting))
+        })
+    }
+
+    fn next_notices(&self, cancelled: &watch::Receiver<u64>) -> Option<String> {
+        if cancelled.has_changed().unwrap_or(false) || !self.tasks().has_notices() {
+            return None;
+        }
+        Some(self.tasks().take_notices().join("\n"))
+    }
+
     fn steer(&self, outbox: Arc<Outbox>, cancelled: watch::Receiver<u64>) -> Steer {
-        let (held, stale) = (self.held.clone(), self.stale.clone());
+        let harness = self.clone();
         Arc::new(move || {
-            std::iter::from_fn(|| next_held(&held, &outbox, &stale, &cancelled))
+            let prompts = std::iter::from_fn(|| harness.next_prompt(&outbox, &cancelled))
                 .filter_map(|text| {
                     text.map_err(|e| eprintln!("A prompt cannot be shown: {e}"))
                         .ok()
-                })
+                });
+            harness
+                .next_notices(&cancelled)
+                .into_iter()
+                .chain(prompts)
                 .collect()
         })
+    }
+
+    fn open_tasks(&self, cwd: String, cx: ConnectionTo<Client>, outbox: Arc<Outbox>) {
+        let harness = self.clone();
+        let report = move |change| {
+            let ended = matches!(change, Change::Ended { .. });
+            let sent = match change {
+                Change::Backgrounded { id, command } => outbox.backgrounded(id, command),
+                Change::Ended { id, exit_code } => outbox.ended(id, exit_code),
+            };
+            let started = if ended {
+                let harness = harness.clone();
+                cx.spawn(async move { harness.start_by_itself().await })
+            } else {
+                Ok(())
+            };
+            if let Err(e) = sent.and(started) {
+                eprintln!("A task cannot be reported: {e}");
+            }
+        };
+        self.tasks().open(cwd, Box::new(report));
+    }
+
+    async fn start_by_itself(self) -> Result<(), Error> {
+        let state = self.state.lock().await;
+        if state.closing || *self.working.borrow() || !self.tasks().has_notices() {
+            return Ok(());
+        }
+        self.working.send_replace(true);
+        drop(state);
+        self.work().await
     }
 
     fn options(&self, state: &State) -> Vec<SessionConfigOption> {
@@ -205,7 +274,9 @@ impl Harness {
     }
 
     fn open(&self, state: &mut State, cx: ConnectionTo<Client>, id: String, setup: Setup) {
-        state.outbox = Some(Outbox::new(cx, &self.shared.settings.data_dir, &id));
+        let outbox = Outbox::new(cx.clone(), &self.shared.settings.data_dir, &id);
+        self.open_tasks(setup.cwd, cx, outbox.clone());
+        state.outbox = Some(outbox);
         let session = &mut state.session;
         session.id = id;
         session.resumed = false;
@@ -274,7 +345,7 @@ impl Harness {
             {
                 state.session.servers = setup.servers;
                 state.session.system_prompt = system_prompt;
-                self.stale.store(true, Ordering::SeqCst);
+                self.set_stale(true);
             }
         }
         state.session.resumed = true;
@@ -329,6 +400,7 @@ impl Harness {
                 .wait_for(|working| !working)
                 .await
                 .map_err(Error::into_internal_error)?;
+            harness.tasks().close().await;
             let mut state = harness.state.lock().await;
             if state.closing {
                 state.closing = false;
@@ -378,8 +450,8 @@ impl Harness {
             Ok(text) => text,
             Err(e) => return responder.respond_with_error(e),
         };
-        let mut held = self.held.lock().unwrap();
         if let Some(key) = &r.idempotency_key {
+            let mut held = self.held.lock().unwrap();
             if let Some(waiting) = state
                 .current
                 .iter_mut()
@@ -397,12 +469,13 @@ impl Harness {
                 return responder.respond(PromptResponse::new(message));
             }
         }
-        held.push_back(Waiting {
+        let waiting = Waiting {
             content: r.prompt,
             text,
             key: r.idempotency_key,
             responders: vec![responder],
-        });
+        };
+        self.change_held(|held| held.push_back(waiting));
         if !*self.working.borrow() {
             self.working.send_replace(true);
             let harness = self.clone();
@@ -421,32 +494,50 @@ impl Harness {
     }
 
     async fn work(self) -> Result<(), Error> {
+        let mut starts_by_itself = true;
         loop {
             let mut state = self.state.lock().await;
-            let next = self.held.lock().unwrap().pop_front();
-            let Some(waiting) = next else {
+            let next = self.change_held(VecDeque::pop_front);
+            let notices = starts_by_itself && !state.closing && self.tasks().has_notices();
+            if next.is_none() && !notices {
                 self.working.send_replace(false);
                 return Ok(());
-            };
+            }
             let mut cancelled = self.shared.cancel.subscribe();
             cancelled.borrow_and_update();
-            state.current = Some(waiting);
+            state.current = next;
             drop(state);
-            if let Err(e) = self.turn(&mut cancelled).await {
-                eprintln!("The Turn cannot be reported: {e}");
+            starts_by_itself = match self.turn(&mut cancelled).await {
+                Ok(started) => started,
+                Err(e) => {
+                    eprintln!("The Turn cannot be reported: {e}");
+                    false
+                }
+            };
+        }
+    }
+
+    async fn reject(&self, outbox: &Outbox, error: Error) -> Result<bool, Error> {
+        match self.state.lock().await.current.take() {
+            Some(waiting) => waiting.answer(Err(error)),
+            None => {
+                outbox.running()?;
+                outbox.finish(stop_reason(error.into()))?;
             }
         }
+        Ok(false)
     }
 
-    async fn reject(&self, error: Error) {
+    async fn reject_as_cancelled(&self) -> Result<bool, Error> {
         if let Some(waiting) = self.state.lock().await.current.take() {
-            waiting.answer(Err(error));
+            waiting.answer(Err(Error::request_cancelled()));
         }
+        Ok(false)
     }
 
-    async fn turn(&self, cancelled: &mut watch::Receiver<u64>) -> Result<(), Error> {
+    async fn turn(&self, cancelled: &mut watch::Receiver<u64>) -> Result<bool, Error> {
         let mut state = self.state.lock().await;
-        if self.stale.swap(false, Ordering::SeqCst) {
+        if self.set_stale(false) {
             state.session.agent = None;
         }
         let installed = state.session.agent.is_some();
@@ -458,8 +549,7 @@ impl Harness {
         let (mut agent, model) = match taken {
             Ok(taken) => taken,
             Err(e) => {
-                self.reject(e).await;
-                return Ok(());
+                return self.reject(&outbox, e).await;
             }
         };
         if !installed && !servers.is_empty() {
@@ -472,27 +562,23 @@ impl Harness {
             );
             match installing.await {
                 Ok(true) => {}
-                Ok(false) => {
-                    self.reject(Error::request_cancelled()).await;
-                    return Ok(());
-                }
-                Err(e) => {
-                    self.reject(e).await;
-                    return Ok(());
-                }
+                Ok(false) => return self.reject_as_cancelled().await,
+                Err(e) => return self.reject(&outbox, e).await,
             }
         }
         let mut state = self.state.lock().await;
         if cancelled.has_changed().unwrap_or(false) {
             state.session.agent = Some(agent);
             drop(state);
-            self.reject(Error::request_cancelled()).await;
-            return Ok(());
+            return self.reject_as_cancelled().await;
         }
-        let Some(waiting) = state.current.take() else {
-            return Ok(());
+        let mut text = match state.current.take() {
+            Some(waiting) => insert(&outbox, waiting)?,
+            None => match self.next_notices(cancelled) {
+                Some(notices) => notices,
+                None => return Ok(false),
+            },
         };
-        let mut text = insert(&outbox, waiting)?;
         drop(state);
         outbox.running()?;
         let steering = turn::steering(&agent, self.steer(outbox.clone(), cancelled.clone()));
@@ -510,27 +596,25 @@ impl Harness {
             if !matches!(ended, Ok(Ended::Answered)) {
                 break ended;
             }
-            match next_held(&self.held, &outbox, &self.stale, cancelled) {
-                Some(next) => text = next?,
-                None => break ended,
-            }
+            text = match self.next_prompt(&outbox, cancelled) {
+                Some(next) => next?,
+                None if !self.held.lock().unwrap().is_empty() => break ended,
+                None => match self.next_notices(cancelled) {
+                    Some(notices) => notices,
+                    None => break ended,
+                },
+            };
         };
         steering.remove();
         let mut state = self.state.lock().await;
         state.session.agent = Some(agent);
         drop(state);
-        let stop_reason = match ended {
+        outbox.finish(match ended {
             Ok(Ended::Answered) => StopReason::EndTurn,
             Ok(Ended::Cancelled) => StopReason::Cancelled,
-            Err(failed) => match failed.limit {
-                Some(Limit::Tokens) => StopReason::MaxTokens,
-                Some(Limit::ModelCalls) => StopReason::MaxTurnRequests,
-                None => StopReason::Error(
-                    ErrorStopReason::new().error(schema::Error::from(failed.error)),
-                ),
-            },
-        };
-        outbox.finish(stop_reason)
+            Err(failed) => stop_reason(failed),
+        })?;
+        Ok(true)
     }
 }
 

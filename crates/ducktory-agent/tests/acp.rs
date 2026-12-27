@@ -760,7 +760,10 @@ mod docker {
     }
 
     fn agent_in(model: &Model, id: &str) -> Client {
-        let mut env = settings(model);
+        agent_with(settings(model), id)
+    }
+
+    fn agent_with(mut env: Vec<(&'static str, String)>, id: &str) -> Client {
         env.retain(|(name, _)| *name != "DUCKTORY_CONTAINER");
         env.push(("DUCKTORY_CONTAINER", id.to_string()));
         for name in ["DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"] {
@@ -787,44 +790,437 @@ mod docker {
         value.to_string()
     }
 
+    fn shell(arguments: Value) -> String {
+        tool_reply("shell", &arguments.to_string(), 1, 1)
+    }
+
+    fn call(tool: &str, arguments: Value) -> String {
+        tool_reply(tool, &arguments.to_string(), 1, 1)
+    }
+
+    fn tool_result(model: &Model, request: usize) -> String {
+        let requests = model.requests.lock().unwrap();
+        requests[request]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|message| message["role"] == "tool")
+            .unwrap()["content"]
+            .to_string()
+    }
+
+    fn last_message(model: &Model, request: usize) -> Value {
+        let requests = model.requests.lock().unwrap();
+        requests[request]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    }
+
+    fn tasks_on_the_wire(client: &Client) -> Vec<Value> {
+        client
+            .notifications
+            .iter()
+            .map(|n| n["params"]["update"].clone())
+            .filter(|update| {
+                ["terminal_update", "state_update"]
+                    .contains(&update["sessionUpdate"].as_str().unwrap())
+            })
+            .map(|mut update| {
+                update.as_object_mut().unwrap().remove("sessionUpdate");
+                update
+            })
+            .collect()
+    }
+
+    fn listed(id: &str) -> Value {
+        json!([{"type": "terminal", "terminalId": id}])
+    }
+
     #[tokio::test]
     #[ignore = "needs Docker"]
-    async fn a_command_past_its_timeout_is_killed_and_what_it_wrote_comes_back() {
+    async fn a_command_past_its_timeout_goes_on_and_the_agent_works_when_it_ends() {
+        let (docker, id, _gone) = workbench().await;
+        let command = "echo started; sleep 4; echo finished; exit 3";
+        let model = fake_model(vec![
+            shell(json!({"cmd": command, "timeout_sec": 1})),
+            text_reply("waiting", 1, 1),
+            text_reply("seen", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        client.prompt("go").await;
+        let result = tool_result(&model, 1);
+        assert!(result.contains("started"), "{result}");
+        assert!(result.contains("task 1"), "{result}");
+        assert!(result.contains("/tmp/ducktory/tasks/1.log"), "{result}");
+        until(&mut client, |m| m["params"]["update"]["state"] == "running").await;
+        until_idle(&mut client).await;
+        assert_eq!(
+            tasks_on_the_wire(&client),
+            [
+                json!({"state": "running", "background": []}),
+                json!({"terminalId": "1", "command": command}),
+                json!({"state": "running", "background": listed("1")}),
+                json!({"state": "idle", "stopReason": "end_turn", "background": listed("1")}),
+                json!({"terminalId": "1", "exitStatus": {"exitCode": 3}}),
+                json!({"state": "idle", "background": []}),
+                json!({"state": "running", "background": []}),
+                json!({"state": "idle", "stopReason": "end_turn", "background": []}),
+            ]
+        );
+        let notice = last_message(&model, 2);
+        assert_eq!(notice["role"], "user", "{notice}");
+        assert!(
+            notice.to_string().contains(
+                r#"<background-task id=\"1\" exit-code=\"3\" output=\"/tmp/ducktory/tasks/1.log\"/>"#
+            ),
+            "{notice}"
+        );
+        assert_eq!(updates(&client, "user_message").len(), 1);
+        assert_eq!(
+            sh(&docker, &id, "cat /tmp/ducktory/tasks/1.log").await,
+            "started\nfinished\n"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_prompt_during_a_command_moves_it_to_the_background_and_is_read_at_once() {
         let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![
-            tool_reply(
-                "shell",
-                &arguments(
-                    json!({"command": "echo started; sleep 301 & sleep 302", "timeout_seconds": 1}),
-                ),
-                1,
-                1,
+            shell(json!({"cmd": "echo started; sleep 306", "timeout_sec": 600})),
+            text_reply("read it", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        client.call("session/prompt", words(&client, "go")).await;
+        until(&mut client, |m| {
+            m["params"]["update"]["status"] == "in_progress"
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let sent = std::time::Instant::now();
+        client
+            .call("session/prompt", words(&client, "kumquat"))
+            .await;
+        assert!(
+            sent.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            sent.elapsed()
+        );
+        let idle = until_idle(&mut client).await;
+        assert_eq!(idle["background"], listed("1"), "{idle}");
+        assert!(tool_result(&model, 1).contains("started"));
+        assert!(last_message(&model, 1).to_string().contains("kumquat"));
+        assert_eq!(count(&docker, &id, "sleep 306").await, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_background_command_is_listed_answered_through_its_input_and_stopped() {
+        let (docker, id, _gone) = workbench().await;
+        let question = "printf 'name? '; read name; echo \"hello $name\"; printf 'token? '; read token; echo \"got ${#token}\"; trap '' TERM; while :; do sleep 1; done";
+        let model = fake_model(vec![
+            shell(json!({"cmd": question, "bg": true, "cwd": "/tmp"})),
+            call("write_stdin", json!({"task_id": "1", "data": "Ada\n"})),
+            shell(json!({"cmd": "printf 'secret\\n' > token"})),
+            call("write_stdin", json!({"task_id": "1", "data_file": "token"})),
+            call("write_stdin", json!({"task_id": "1"})),
+            call("write_stdin", json!({"task_id": "2", "data": "x"})),
+            shell(json!({"cmd": "sleep 1; cat /tmp/ducktory/tasks/1.log"})),
+            call("task_list", json!({})),
+            call("task_stop", json!({"task_id": "1"})),
+            call("task_stop", json!({"task_id": "1", "force": true})),
+            text_reply("done", 1, 1),
+        ])
+        .await;
+        let mut env = settings(&model);
+        env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
+        env.push(("DUCKTORY_MAX_MODEL_CALLS", "20".into()));
+        let mut client = agent_with(env, &id);
+        client.open(false).await;
+        client.prompt("go").await;
+        assert!(tool_result(&model, 1).contains("Task 1"));
+        assert!(tool_result(&model, 2).contains("Wrote 4 bytes to task 1"));
+        assert!(tool_result(&model, 4).contains("Wrote 7 bytes to task 1"));
+        assert!(tool_result(&model, 5).contains("exactly one of data and data_file"));
+        assert!(tool_result(&model, 6).contains("Task 2 has ended"));
+        let output = tool_result(&model, 7);
+        assert!(
+            output.contains("name? hello Ada\\ntoken? got 6"),
+            "{output}"
+        );
+        let list = tool_result(&model, 8);
+        assert!(
+            list.contains("1\\tbackground\\t\\t/tmp/ducktory/tasks/1.log\\tprintf"),
+            "{list}"
+        );
+        assert!(
+            list.contains("2\\tended\\t0\\t/tmp/ducktory/tasks/2.log"),
+            "{list}"
+        );
+        assert!(tool_result(&model, 9).contains("still running"));
+        assert!(tool_result(&model, 10).contains("Task 1 ended with exit code 137"));
+        assert!(
+            last_message(&model, 10)
+                .to_string()
+                .contains("<background-task id=")
+        );
+        assert_eq!(count(&docker, &id, "while").await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_program_that_reads_to_the_end_finishes_when_its_input_is_closed() {
+        let (docker, id, _gone) = workbench().await;
+        let reads_all = "cat; echo end; sleep 30";
+        let model = fake_model(vec![
+            shell(json!({"cmd": reads_all, "bg": true})),
+            call("write_stdin", json!({"task_id": "1", "data": "one\n"})),
+            call(
+                "write_stdin",
+                json!({"task_id": "1", "data": "", "close": true}),
             ),
+            call("write_stdin", json!({"task_id": "1", "data": "two\n"})),
+            shell(json!({"cmd": "printf 'three\n' > lines"})),
+            shell(json!({"cmd": reads_all, "bg": true})),
+            call(
+                "write_stdin",
+                json!({"task_id": "3", "data_file": "lines", "close": true}),
+            ),
+            shell(json!({"cmd": "cat; echo end", "bg": true, "pty": true})),
+            call(
+                "write_stdin",
+                json!({"task_id": "4", "data": "four\r", "close": true}),
+            ),
+            call(
+                "write_stdin",
+                json!({"task_id": "4", "data": "five\r\u{4}"}),
+            ),
+            shell(json!({"cmd": "sleep 2"})),
+            text_reply("done", 1, 1),
+        ])
+        .await;
+        let mut env = settings(&model);
+        env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
+        env.push(("DUCKTORY_MAX_MODEL_CALLS", "20".into()));
+        let mut client = agent_with(env, &id);
+        client.open(false).await;
+        client.prompt("go").await;
+        assert!(tool_result(&model, 3).contains("Wrote 0 bytes to task 1 and closed its input."));
+        assert!(tool_result(&model, 4).contains("The input of task 1 is closed."));
+        assert!(tool_result(&model, 7).contains("Wrote 6 bytes to task 3 and closed its input."));
+        assert!(tool_result(&model, 9).contains("Nothing was written"));
+        for (task, output) in [
+            (1, "one\nend\n"),
+            (3, "three\nend\n"),
+            (4, "five\nfive\nend\n"),
+        ] {
+            let file = format!("cat /tmp/ducktory/tasks/{task}.log");
+            assert_eq!(sh(&docker, &id, &file).await, output);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_program_that_needs_a_terminal_gets_one_and_its_file_shows_the_screen() {
+        let (docker, id, _gone) = workbench().await;
+        let program = "[ -t 0 ] && [ -t 1 ] || exit 9; stty size; printf '\\033[31mred\\033[0m 10%%\\r'; printf 'done 100%%\\nready? '; read answer; echo \"you said $answer\"";
+        let model = fake_model(vec![
+            shell(json!({"cmd": program})),
+            shell(json!({"cmd": program, "pty": true, "timeout_sec": 2})),
+            call("write_stdin", json!({"task_id": "2", "data": "yes\r"})),
+            shell(json!({"cmd": "sleep 2"})),
+            text_reply("done", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        client.prompt("go").await;
+        assert!(tool_result(&model, 1).contains("exit code 9"));
+        let shown = tool_result(&model, 2);
+        assert!(
+            shown.contains("30 120\\ndone 100%\\nready?\\n[still running"),
+            "{shown}"
+        );
+        assert_eq!(
+            sh(&docker, &id, "cat /tmp/ducktory/tasks/2.log").await,
+            "30 120\ndone 100%\nready? yes\nyou said yes\n"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_cancel_leaves_background_tasks_running_and_a_close_ends_them() {
+        let (docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            shell(json!({"cmd": "sleep 307 & sleep 308", "bg": true})),
+            shell(json!({"cmd": "sleep 300 &"})),
+            shell(json!({"cmd": "sleep 309"})),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        let idle = client.prompt_and_cancel("go", Duration::from_secs(3)).await;
+        assert_eq!(idle["stopReason"], "cancelled", "{idle}");
+        assert_eq!(idle["background"], listed("1"), "{idle}");
+        for _ in 0..30 {
+            if count(&docker, &id, "sleep 309").await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(count(&docker, &id, "sleep 309").await, 0);
+        assert_eq!(count(&docker, &id, "sleep 30").await, 3);
+        client.notifications.clear();
+        client
+            .call(
+                "session/resume",
+                json!({"sessionId": client.session, "cwd": "/workspace", "mcpServers": []}),
+            )
+            .await;
+        assert_eq!(
+            tasks_on_the_wire(&client),
+            [
+                json!({"terminalId": "1", "command": "sleep 307 & sleep 308"}),
+                json!({"state": "idle", "background": listed("1")}),
+            ]
+        );
+        client.notifications.clear();
+        let session = json!({"sessionId": client.session});
+        let closed = client.call("session/close", session).await;
+        assert!(closed["result"].is_object(), "{closed}");
+        assert_eq!(count(&docker, &id, "sleep 30").await, 0);
+        assert_eq!(
+            tasks_on_the_wire(&client),
+            [
+                json!({"terminalId": "1", "exitStatus": {"exitCode": 137}}),
+                json!({"state": "idle", "background": []}),
+            ]
+        );
+        assert_eq!(model.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_task_that_ended_before_a_cancel_puts_the_agent_to_work_after_it() {
+        let (_docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            shell(json!({"cmd": "sleep 1", "bg": true})),
+            shell(json!({"cmd": "sleep 310"})),
+            text_reply("seen", 1, 1),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        let idle = client.prompt_and_cancel("go", Duration::from_secs(4)).await;
+        assert_eq!(idle["stopReason"], "cancelled", "{idle}");
+        assert_eq!(until_idle(&mut client).await["stopReason"], "end_turn");
+        assert!(
+            last_message(&model, 2)
+                .to_string()
+                .contains("<background-task id=")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_command_outlives_the_turn_timeout_and_a_new_agent_numbers_its_tasks_after_the_old() {
+        let (docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            shell(json!({"cmd": "sleep 5; echo finished; exit 3"})),
+            text_reply("it ended", 1, 1),
+        ])
+        .await;
+        let mut env = settings(&model);
+        env.retain(|(name, _)| *name != "DUCKTORY_TURN_TIMEOUT_SECONDS");
+        env.push(("DUCKTORY_TURN_TIMEOUT_SECONDS", "2".into()));
+        let mut client = agent_with(env, &id);
+        client.open(false).await;
+        let idle = client.prompt("go").await;
+        assert_eq!(idle["stopReason"], "error", "{idle}");
+        assert_eq!(idle["background"], listed("1"), "{idle}");
+        until(&mut client, |m| m["params"]["update"]["state"] == "running").await;
+        assert_eq!(until_idle(&mut client).await["stopReason"], "end_turn");
+        assert!(
+            last_message(&model, 1)
+                .to_string()
+                .contains(r#"exit-code=\"3\""#)
+        );
+        assert_eq!(
+            sh(&docker, &id, "cat /tmp/ducktory/tasks/1.log").await,
+            "finished\n"
+        );
+        client.child.kill().await.unwrap();
+
+        let model = fake_model(vec![
+            shell(json!({"cmd": "true", "bg": true})),
             text_reply("ok", 1, 1),
         ])
         .await;
         let mut client = agent_in(&model, &id);
         client.open(false).await;
-        let answer = client.prompt("go").await;
-        assert_eq!(answer["stopReason"], "end_turn", "{answer}");
-        let result = model.requests.lock().unwrap()[1].to_string();
-        assert!(result.contains("started"), "{result}");
-        assert!(result.contains("killed"), "{result}");
-        assert_eq!(count(&docker, &id, "sleep 30").await, 0);
+        client.prompt("go").await;
+        assert!(tool_result(&model, 1).contains("Task 2"));
     }
 
     #[tokio::test]
     #[ignore = "needs Docker"]
-    async fn a_command_that_leaves_a_background_process_returns_when_it_exits() {
+    async fn a_prompt_that_waits_for_a_changed_resume_does_not_move_a_command() {
+        let (_docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            Reply::Sse(shell(json!({"cmd": "sleep 5", "bg": true}))),
+            Reply::Sse(shell(json!({"cmd": "sleep 3; echo slept"}))),
+            Reply::After(Duration::from_secs(4), text_reply("first", 1, 1)),
+            Reply::Sse(text_reply("second", 1, 1)),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        client.call("session/prompt", words(&client, "go")).await;
+        requested(&model, 2).await;
+        let resume = json!({
+            "sessionId": client.session,
+            "cwd": "/workspace",
+            "mcpServers": [],
+            "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "Changed."}]}
+        });
+        client.call("session/resume", resume).await;
+        client
+            .call("session/prompt", words(&client, "kumquat"))
+            .await;
+        let result = tool_result(&model, 2);
+        assert!(result.contains("slept"), "{result}");
+        assert!(!result.contains("still running"), "{result}");
+        until_idle(&mut client).await;
+        assert_eq!(client.said(), "firstsecond");
+        let next = model.requests.lock().unwrap()[3].to_string();
+        assert!(next.contains("Changed."), "{next}");
+        assert!(next.contains("kumquat"), "{next}");
+        assert!(next.contains("<background-task id="), "{next}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_command_that_leaves_processes_returns_when_it_exits_and_they_can_be_stopped() {
         let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![
             tool_reply(
                 "shell",
-                &arguments(json!({"command": "sleep 303 & echo launched", "timeout_seconds": 60})),
+                &arguments(json!({"cmd": "sleep 303 & (trap '' TERM; exec sleep 313) & echo launched", "timeout_sec": 60})),
                 1,
                 1,
             ),
             text_reply("ok", 1, 1),
+            call("task_stop", json!({"task_id": "1"})),
+            call("task_stop", json!({"task_id": "1", "force": true})),
+            call("task_stop", json!({"task_id": "1"})),
+            text_reply("stopped", 1, 1),
         ])
         .await;
         let mut client = agent_in(&model, &id);
@@ -839,6 +1235,15 @@ mod docker {
         let result = model.requests.lock().unwrap()[1].to_string();
         assert!(result.contains("launched"), "{result}");
         assert_eq!(count(&docker, &id, "sleep 303").await, 1);
+        client.prompt("stop them").await;
+        let asked = tool_result(&model, 3);
+        assert!(
+            asked.contains("exit code 0, but 1 of the processes"),
+            "{asked}"
+        );
+        assert!(tool_result(&model, 4).contains("none of its processes run any more"));
+        assert!(tool_result(&model, 5).contains("had already ended with exit code 0"));
+        assert_eq!(count(&docker, &id, "sleep 3").await, 0);
     }
 
     #[tokio::test]
@@ -848,7 +1253,7 @@ mod docker {
         let model = fake_model(vec![
             tool_reply(
                 "shell",
-                &arguments(json!({"command": "sleep 304 & sleep 305"})),
+                &arguments(json!({"cmd": "sleep 304 & sleep 305"})),
                 1,
                 1,
             ),
@@ -905,7 +1310,7 @@ mod docker {
         let model = fake_model(vec![
             tool_reply(
                 "shell",
-                &arguments(json!({"command": "seq 1 200000; echo FAILED-AT-THE-END; exit 1"})),
+                &arguments(json!({"cmd": "seq 1 200000; echo FAILED-AT-THE-END; exit 1"})),
                 1,
                 1,
             ),
@@ -948,7 +1353,7 @@ mod docker {
         let model = fake_model(vec![
             tool_reply(
                 "shell",
-                "{\"command\":\"echo one > a.txt && pwd && exit 3\"}",
+                "{\"cmd\":\"echo one > a.txt && pwd && exit 3\"}",
                 1,
                 1,
             ),
