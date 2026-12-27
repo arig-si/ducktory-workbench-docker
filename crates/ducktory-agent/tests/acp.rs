@@ -129,7 +129,6 @@ struct McpMode {
     fail_lists: usize,
     names: Option<Vec<&'static str>>,
     paged: bool,
-    hold_calls: bool,
 }
 
 const MODELS: &str = r#"[{"id":"small","input":1.0,"output":2.0},{"id":"big","input":10.0,"output":20.0,"cached_read":1.0},{"id":"free"}]"#;
@@ -249,94 +248,81 @@ impl Client {
     }
 
     async fn open(&mut self, mcp: bool) -> Value {
-        let init = self
-            .call(
-                "initialize",
-                json!({"protocolVersion": 1, "clientCapabilities": {}}),
-            )
-            .await;
-        assert_eq!(
-            init["result"]["agentCapabilities"]["mcpCapabilities"]["acp"],
-            true
-        );
-        let servers = if mcp {
-            json!([{"type": "acp", "name": "matara", "serverId": "srv-1"}])
-        } else {
-            json!([])
-        };
+        let init = self.call("initialize", initialize()).await;
+        assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
         let new = self
             .call(
                 "session/new",
                 json!({
                     "cwd": "/workspace",
-                    "mcpServers": servers,
+                    "mcpServers": servers(mcp),
                     "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "You are on Station S."}]}
                 }),
             )
             .await;
-        if let Some(id) = new["result"]["sessionId"].as_str() {
-            self.session = id.to_string();
-        }
+        self.session = new["result"]["sessionId"].as_str().unwrap().to_string();
         new
     }
 
     async fn resume(&mut self, id: &str, mcp: bool) -> Value {
-        self.call(
-            "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {}}),
-        )
-        .await;
-        let servers = if mcp {
-            json!([{"type": "acp", "name": "matara", "serverId": "srv-1"}])
-        } else {
-            json!([])
-        };
-        self.session = id.to_string();
-        self.call(
-            "session/resume",
-            json!({"sessionId": id, "cwd": "/workspace", "mcpServers": servers}),
-        )
-        .await
+        self.reopen(json!({"sessionId": id, "cwd": "/workspace", "mcpServers": servers(mcp)}))
+            .await
+    }
+
+    async fn replay(&mut self, id: &str) -> Value {
+        self.reopen(json!({"sessionId": id, "cwd": "/workspace", "mcpServers": [], "replayFrom": {"type": "start"}}))
+            .await
+    }
+
+    async fn reopen(&mut self, params: Value) -> Value {
+        self.call("initialize", initialize()).await;
+        self.session = params["sessionId"].as_str().unwrap().to_string();
+        self.call("session/resume", params).await
     }
 
     async fn prompt(&mut self, text: &str) -> Value {
-        self.call(
-            "session/prompt",
-            json!({"sessionId": self.session, "prompt": [{"type": "text", "text": text}]}),
-        )
-        .await
+        let params = words(self, text);
+        let answer = self.call("session/prompt", params).await;
+        if answer.get("error").is_some() {
+            return answer;
+        }
+        until_idle(self).await
     }
 
     async fn prompt_and_cancel(&mut self, text: &str, after: Duration) -> Value {
-        self.next += 1;
-        let id = self.next;
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": self.session, "prompt": [{"type": "text", "text": text}]}}))
-            .await;
+        let params = words(self, text);
+        let answer = self.call("session/prompt", params).await;
+        assert!(answer["result"]["messageId"].is_string(), "{answer}");
         tokio::time::sleep(after).await;
+        self.cancel().await;
+        until_idle(self).await
+    }
+
+    async fn cancel(&mut self) {
         self.send(
             json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session}}),
         )
         .await;
+    }
+
+    async fn until_tool_call(&mut self) -> Value {
         loop {
             let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line())
                 .await
-                .expect("the cancelled Turn is answered")
+                .expect("the agent works")
                 .unwrap()
                 .expect("the agent is still running");
             let message: Value = serde_json::from_str(&line).unwrap();
-            if message["method"] == "mcp/message" {
-                self.mcp_calls.push(message["params"].clone());
-                if self.mcp.hold_calls && message["params"]["method"] == "tools/call" {
-                    continue;
-                }
-                let reply = self.mcp(&message["params"]);
-                self.send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
-                    .await;
-            } else if message.get("method").is_some() {
+            if message["method"] != "mcp/message" {
                 self.notifications.push(message);
-            } else if message["id"] == json!(id) {
+                continue;
+            }
+            if message["params"]["method"] == "tools/call" {
                 return message;
             }
+            let reply = self.mcp(&message["params"]);
+            self.send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
+                .await;
         }
     }
 
@@ -368,56 +354,100 @@ impl Client {
     }
 }
 
-#[tokio::test]
-async fn it_answers_a_prompt_and_reports_cost_as_it_goes() {
-    let model = fake_model(vec![text_reply("Hello", 1_000_000, 500_000)]).await;
-    let mut client = Client::start(settings(&model));
-    let new = client.open(false).await;
-    assert!(!client.session.is_empty());
-    let option = &new["result"]["configOptions"][0];
-    assert_eq!(option["id"], "model");
-    assert_eq!(option["category"], "model");
-    assert_eq!(option["currentValue"], "small");
-    assert_eq!(option["options"].as_array().unwrap().len(), 3);
-
-    let answer = client.prompt("hi").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn");
-    assert_eq!(client.said(), "Hello");
-    assert_eq!(client.costs(), vec![2.0]);
-    let request = model.requests.lock().unwrap()[0].clone();
-    assert_eq!(request["model"], "small");
-    assert!(request.to_string().contains("You are on Station S."));
+fn initialize() -> Value {
+    json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": {}})
 }
 
-#[tokio::test]
-async fn the_model_is_chosen_with_set_config_option_before_the_first_prompt() {
-    let model = fake_model(vec![text_reply("Hi", 1_000_000, 0)]).await;
-    let mut client = Client::start(settings(&model));
-    client.open(false).await;
-    let unknown = client
-        .call(
-            "session/set_config_option",
-            json!({"sessionId": client.session, "configId": "model", "type": "select", "value": "nope"}),
-        )
+fn servers(mcp: bool) -> Value {
+    if mcp {
+        json!([{"type": "acp", "name": "matara", "serverId": "srv-1"}])
+    } else {
+        json!([])
+    }
+}
+
+async fn next(client: &mut Client) -> Value {
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(20), client.lines.next_line())
+            .await
+            .expect("the agent answers")
+            .unwrap()
+            .expect("the agent is still running");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] != "mcp/message" {
+            return message;
+        }
+        client.mcp_calls.push(message["params"].clone());
+        let reply = client.mcp(&message["params"]);
+        client
+            .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
+            .await;
+    }
+}
+
+async fn until(client: &mut Client, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut heard = Vec::new();
+    loop {
+        let message = next(client).await;
+        let done = last(&message);
+        if message.get("method").is_some() {
+            client.notifications.push(message.clone());
+        }
+        heard.push(message);
+        if done {
+            return heard;
+        }
+    }
+}
+
+async fn until_idle(client: &mut Client) -> Value {
+    let heard = until(client, |m| m["params"]["update"]["state"] == "idle").await;
+    heard.last().unwrap()["params"]["update"].clone()
+}
+
+async fn until_answer(client: &mut Client, id: u64) -> Vec<Value> {
+    until(client, |m| m.get("method").is_none() && m["id"] == id).await
+}
+
+async fn ask(client: &mut Client, method: &str, params: Value) -> u64 {
+    client.next += 1;
+    let id = client.next;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
         .await;
-    assert!(unknown["error"].is_object());
-    let set = client
-        .call(
-            "session/set_config_option",
-            json!({"sessionId": client.session, "configId": "model", "type": "select", "value": "big"}),
-        )
-        .await;
-    assert_eq!(set["result"]["configOptions"][0]["currentValue"], "big");
-    client.prompt("hi").await;
-    assert_eq!(model.requests.lock().unwrap()[0]["model"], "big");
-    assert_eq!(client.costs(), vec![10.0]);
-    let late = client
-        .call(
-            "session/set_config_option",
-            json!({"sessionId": client.session, "configId": "model", "type": "select", "value": "small"}),
-        )
-        .await;
-    assert!(late["error"].is_object());
+    id
+}
+
+async fn requested(model: &Model, count: usize) {
+    while model.requests.lock().unwrap().len() < count {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn words(client: &Client, text: &str) -> Value {
+    json!({"sessionId": client.session, "prompt": [{"type": "text", "text": text}]})
+}
+
+fn model_is(client: &Client, value: &str) -> Value {
+    json!({"sessionId": client.session, "configId": "model", "type": "id", "value": value})
+}
+
+fn kinds(client: &Client) -> Vec<String> {
+    client
+        .notifications
+        .iter()
+        .map(|n| {
+            let update = &n["params"]["update"];
+            let kind = update["sessionUpdate"].as_str().unwrap();
+            match update["state"].as_str() {
+                Some(state) => state.to_string(),
+                None => match update["status"].as_str() {
+                    Some(status) => format!("{kind} {status}"),
+                    None => kind.to_string(),
+                },
+            }
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -426,13 +456,10 @@ async fn a_model_without_prices_reports_no_cost() {
     let mut client = Client::start(settings(&model));
     client.open(false).await;
     client
-        .call(
-            "session/set_config_option",
-            json!({"sessionId": client.session, "configId": "model", "type": "select", "value": "free"}),
-        )
+        .call("session/set_config_option", model_is(&client, "free"))
         .await;
     let answer = client.prompt("hi").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn");
+    assert_eq!(answer["stopReason"], "end_turn");
     assert!(client.costs().is_empty());
 }
 
@@ -469,23 +496,18 @@ async fn it_uses_the_mcp_server_and_the_cost_adds_up_across_calls_and_turns() {
 async fn only_acp_mcp_servers_and_the_workspace_are_accepted() {
     let model = fake_model(Vec::<Reply>::new()).await;
     let mut client = Client::start(settings(&model));
-    client
-        .call(
-            "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {}}),
-        )
-        .await;
+    client.call("initialize", initialize()).await;
     let http = client
         .call(
             "session/new",
             json!({"cwd": "/workspace", "mcpServers": [{"type": "http", "name": "x", "url": "http://x", "headers": []}]}),
         )
         .await;
-    assert!(http["error"].is_object());
+    assert_eq!(http["error"]["code"], -32602, "{http}");
     let elsewhere = client
         .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
         .await;
-    assert!(elsewhere["error"].is_object());
+    assert_eq!(elsewhere["error"]["code"], -32602, "{elsewhere}");
 }
 
 #[tokio::test]
@@ -498,20 +520,6 @@ async fn it_does_not_start_without_its_settings() {
         .spawn()
         .unwrap();
     assert!(!child.wait().await.unwrap().success());
-}
-
-#[tokio::test]
-async fn a_failed_mcp_listing_fails_that_prompt_with_the_reason_and_the_session_lives_on() {
-    let model = fake_model(vec![text_reply("fine", 1, 1)]).await;
-    let mut client = Client::start(settings(&model));
-    client.mcp.fail_lists = 1;
-    client.open(true).await;
-    let first = client.prompt("one").await;
-    let message = first["error"]["message"].as_str().unwrap();
-    assert!(message.contains("list is broken today"), "{first}");
-    let second = client.prompt("two").await;
-    assert_eq!(second["result"]["stopReason"], "end_turn", "{second}");
-    assert_eq!(client.said(), "fine");
 }
 
 #[tokio::test]
@@ -539,7 +547,7 @@ async fn mcp_tools_are_listed_across_all_pages() {
     client.mcp.paged = true;
     client.open(true).await;
     let answer = client.prompt("go").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     let second = model.requests.lock().unwrap()[1].to_string();
     assert!(second.contains("echo: from page two"));
 }
@@ -556,12 +564,9 @@ async fn a_cancelled_turn_ends_as_cancelled_and_the_model_is_told_next_time() {
     let cancelled = client
         .prompt_and_cancel("first prompt", Duration::from_millis(400))
         .await;
-    assert_eq!(
-        cancelled["result"]["stopReason"], "cancelled",
-        "{cancelled}"
-    );
+    assert_eq!(cancelled["stopReason"], "cancelled", "{cancelled}");
     let answer = client.prompt("second prompt").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     assert_eq!(client.said(), "second answer");
     let request = model.requests.lock().unwrap()[1].to_string();
     assert!(request.contains("second prompt"));
@@ -574,36 +579,9 @@ async fn a_cancel_before_any_turn_does_not_cancel_the_next_one() {
     let model = fake_model(vec![text_reply("hi", 1, 1)]).await;
     let mut client = Client::start(settings(&model));
     client.open(false).await;
-    client
-        .send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": client.session}}))
-        .await;
+    client.cancel().await;
     let answer = client.prompt("go").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
-}
-
-#[tokio::test]
-async fn an_unchanged_model_is_accepted_after_the_first_prompt_and_another_is_not() {
-    let model = fake_model(vec![text_reply("hi", 1, 1)]).await;
-    let mut client = Client::start(settings(&model));
-    client.open(false).await;
-    client.prompt("go").await;
-    let same = client
-        .call(
-            "session/set_config_option",
-            json!({"sessionId": client.session, "configId": "model", "type": "select", "value": "small"}),
-        )
-        .await;
-    assert_eq!(
-        same["result"]["configOptions"][0]["currentValue"], "small",
-        "{same}"
-    );
-    let other = client
-        .call(
-            "session/set_config_option",
-            json!({"sessionId": client.session, "configId": "model", "type": "select", "value": "big"}),
-        )
-        .await;
-    assert!(other["error"].is_object());
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
 }
 
 #[tokio::test]
@@ -636,35 +614,6 @@ async fn failures_say_what_happened_and_never_show_the_key() {
                 .as_str()
                 .unwrap()
                 .contains("upstream")
-    );
-}
-
-#[tokio::test]
-async fn the_call_limit_is_named_in_the_error() {
-    let tool = tool_reply("echo", "{\"text\":\"x\"}", 1, 1);
-    let model = fake_model(vec![
-        tool.clone(),
-        tool.clone(),
-        tool.clone(),
-        tool.clone(),
-        tool,
-    ])
-    .await;
-    let mut env = settings(&model);
-    env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
-    env.push(("DUCKTORY_MAX_MODEL_CALLS", "2".into()));
-    let mut client = Client::start(env);
-    client.open(true).await;
-    let answer = client.prompt("loop").await;
-    let message = answer["error"]["message"].as_str().unwrap();
-    assert!(message.contains("2 model calls"), "{answer}");
-    let again = client.prompt("again").await;
-    assert!(
-        again["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("2 model calls"),
-        "{again}"
     );
 }
 
@@ -710,7 +659,7 @@ async fn a_turn_whose_request_the_model_refuses_is_left_out_of_the_history() {
     let failed = client.prompt("forget this").await;
     assert!(failed["error"].is_object(), "{failed}");
     let answer = client.prompt("go on").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     let request = model.requests.lock().unwrap()[2].to_string();
     assert!(!request.contains("forget this"), "{request}");
     assert!(request.contains("go on"), "{request}");
@@ -726,7 +675,7 @@ async fn an_empty_final_answer_after_work_is_not_an_error() {
     let mut client = Client::start(settings(&model));
     client.open(true).await;
     let answer = client.prompt("work").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     assert_eq!(client.said(), "");
 }
 
@@ -857,7 +806,7 @@ mod docker {
         let mut client = agent_in(&model, &id);
         client.open(false).await;
         let answer = client.prompt("go").await;
-        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        assert_eq!(answer["stopReason"], "end_turn", "{answer}");
         let result = model.requests.lock().unwrap()[1].to_string();
         assert!(result.contains("started"), "{result}");
         assert!(result.contains("killed"), "{result}");
@@ -911,10 +860,7 @@ mod docker {
         let cancelled = client
             .prompt_and_cancel("first", Duration::from_secs(2))
             .await;
-        assert_eq!(
-            cancelled["result"]["stopReason"], "cancelled",
-            "{cancelled}"
-        );
+        assert_eq!(cancelled["stopReason"], "cancelled", "{cancelled}");
         for _ in 0..30 {
             if count(&docker, &id, "sleep 30").await == 0 {
                 break;
@@ -923,7 +869,7 @@ mod docker {
         }
         assert_eq!(count(&docker, &id, "sleep 30").await, 0);
         let answer = client.prompt("second prompt").await;
-        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        assert_eq!(answer["stopReason"], "end_turn", "{answer}");
         let request = model.requests.lock().unwrap()[1].to_string();
         assert!(request.contains("the command was killed"), "{request}");
         assert!(request.contains("Cancelled by user"), "{request}");
@@ -1019,7 +965,7 @@ mod docker {
         let mut client = agent_in(&model, &id);
         client.open(false).await;
         let answer = client.prompt("work").await;
-        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        assert_eq!(answer["stopReason"], "end_turn", "{answer}");
         let requests = model.requests.lock().unwrap().clone();
         let shell_result = requests[1].to_string();
         assert!(shell_result.contains("/workspace"), "{shell_result}");
@@ -1031,48 +977,6 @@ mod docker {
             "two\nlines\n"
         );
     }
-}
-
-#[tokio::test]
-async fn a_new_process_resumes_the_session_with_its_history_and_its_cost() {
-    let dir = fresh_dir();
-    let first = fake_model(vec![text_reply("Blue.", 1_000_000, 500_000)]).await;
-    let mut before = Client::start(settings_in(&first, &dir));
-    let init = before.open(false).await;
-    assert!(init["result"]["sessionId"].is_string());
-    before.prompt("What is your favorite color?").await;
-    assert_eq!(before.costs(), vec![2.0]);
-    let id = before.session.clone();
-    before.child.kill().await.unwrap();
-
-    let second = fake_model(vec![text_reply("Still blue.", 1_000_000, 500_000)]).await;
-    let mut after = Client::start(settings_in(&second, &dir));
-    let resumed = after.resume(&id, false).await;
-    assert!(resumed["result"].is_object(), "{resumed}");
-    assert_eq!(resumed["result"]["configOptions"][0]["id"], "model");
-    let answer = after.prompt("And now?").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
-    let request = second.requests.lock().unwrap()[0].to_string();
-    assert!(
-        request.contains("What is your favorite color?"),
-        "{request}"
-    );
-    assert!(request.contains("Blue."), "{request}");
-    assert!(request.contains("You are on Station S."), "{request}");
-    assert_eq!(after.costs(), vec![4.0]);
-}
-
-#[tokio::test]
-async fn the_initialize_response_offers_resume() {
-    let model = fake_model(Vec::<String>::new()).await;
-    let mut client = Client::start(settings(&model));
-    let init = client
-        .call(
-            "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {}}),
-        )
-        .await;
-    assert!(init["result"]["agentCapabilities"]["sessionCapabilities"]["resume"].is_object());
 }
 
 #[tokio::test]
@@ -1091,29 +995,10 @@ async fn a_session_killed_in_the_middle_of_a_tool_call_resumes() {
     let first = fake_model(vec![tool_reply("echo", "{\"text\":\"x\"}", 1, 1)]).await;
     let mut before = Client::start(settings_in(&first, &dir));
     before.open(true).await;
-    before.next += 1;
-    let id = before.next;
     let session = before.session.clone();
-    before
-        .send(json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": session, "prompt": [{"type": "text", "text": "echo x"}]}}))
-        .await;
-    loop {
-        let line = tokio::time::timeout(Duration::from_secs(20), before.lines.next_line())
-            .await
-            .expect("the agent works")
-            .unwrap()
-            .expect("the agent is running");
-        let message: Value = serde_json::from_str(&line).unwrap();
-        if message["method"] == "mcp/message" {
-            if message["params"]["method"] == "tools/call" {
-                break;
-            }
-            let reply = before.mcp(&message["params"]);
-            before
-                .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
-                .await;
-        }
-    }
+    let params = words(&before, "echo x");
+    before.call("session/prompt", params).await;
+    before.until_tool_call().await;
     before.child.kill().await.unwrap();
 
     let second = fake_model(vec![text_reply("Back again.", 1, 1)]).await;
@@ -1121,7 +1006,7 @@ async fn a_session_killed_in_the_middle_of_a_tool_call_resumes() {
     let resumed = after.resume(&session, true).await;
     assert!(resumed["result"].is_object(), "{resumed}");
     let answer = after.prompt("carry on").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     let request = second.requests.lock().unwrap()[0].to_string();
     assert!(request.contains("echo x"), "{request}");
     assert!(request.contains("carry on"), "{request}");
@@ -1141,7 +1026,7 @@ async fn a_throttled_model_call_is_retried() {
     let mut client = Client::start(settings(&model));
     client.open(false).await;
     let answer = client.prompt("go").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     assert_eq!(client.said(), "Fine.");
     assert_eq!(model.requests.lock().unwrap().len(), 2);
 }
@@ -1160,7 +1045,7 @@ async fn a_long_conversation_is_summarized_when_the_model_context_is_nearly_full
     let long = "word ".repeat(400);
     for turn in 0..5 {
         let answer = client.prompt(&format!("{turn} {long}")).await;
-        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     }
     let requests = model.requests.lock().unwrap().clone();
     assert!(
@@ -1182,7 +1067,7 @@ fn updates<'a>(client: &'a Client, kind: &str) -> Vec<&'a Value> {
 }
 
 #[tokio::test]
-async fn the_turn_reports_text_and_tool_calls_while_it_happens() {
+async fn a_tool_call_is_reported_with_its_input_and_output() {
     let model = fake_model(vec![
         tool_reply("echo", "{\"text\":\"hi\"}", 1, 1),
         text_reply("All done.", 1, 1),
@@ -1191,28 +1076,16 @@ async fn the_turn_reports_text_and_tool_calls_while_it_happens() {
     let mut client = Client::start(settings(&model));
     client.open(true).await;
     let answer = client.prompt("echo hi").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
-    let started = updates(&client, "tool_call");
-    assert_eq!(started.len(), 1);
-    assert_eq!(started[0]["toolCallId"], "call_1");
-    assert_eq!(started[0]["title"], "echo");
-    assert_eq!(started[0]["status"], "in_progress");
-    assert_eq!(started[0]["rawInput"], json!({"text": "hi"}));
-    let finished = updates(&client, "tool_call_update");
-    assert_eq!(finished.len(), 1);
-    assert_eq!(finished[0]["status"], "completed");
-    assert!(finished[0].to_string().contains("echo: hi"));
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
+    let calls = updates(&client, "tool_call_update");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["toolCallId"], "call_1");
+    assert_eq!(calls[0]["title"], "echo");
+    assert_eq!(calls[0]["status"], "in_progress");
+    assert_eq!(calls[0]["rawInput"], json!({"text": "hi"}));
+    assert_eq!(calls[1]["status"], "completed");
+    assert!(calls[1].to_string().contains("echo: hi"));
     assert_eq!(client.said(), "All done.");
-    let order: Vec<&str> = client
-        .notifications
-        .iter()
-        .filter_map(|n| n["params"]["update"]["sessionUpdate"].as_str())
-        .filter(|k| ["tool_call", "tool_call_update", "agent_message_chunk"].contains(k))
-        .collect();
-    assert_eq!(
-        order,
-        ["tool_call", "tool_call_update", "agent_message_chunk"]
-    );
 }
 
 #[tokio::test]
@@ -1226,8 +1099,8 @@ async fn a_failed_tool_call_is_reported_as_failed() {
     client.open(false).await;
     client.prompt("go").await;
     let finished = updates(&client, "tool_call_update");
-    assert_eq!(finished.len(), 1);
-    assert_eq!(finished[0]["status"], "failed");
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[1]["status"], "failed");
 }
 
 #[tokio::test]
@@ -1244,17 +1117,17 @@ async fn the_todo_tool_is_offered_and_its_list_is_reported_as_a_plan() {
     let mut client = Client::start(settings(&model));
     client.open(false).await;
     let answer = client.prompt("plan").await;
-    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["stopReason"], "end_turn", "{answer}");
     let request = model.requests.lock().unwrap()[0].to_string();
     assert!(request.contains("\"name\":\"todo_write\""));
-    let plans = updates(&client, "plan");
+    let plans = updates(&client, "plan_update");
     assert_eq!(plans.len(), 1);
-    let entries = plans[0]["entries"].as_array().unwrap();
+    let entries = plans[0]["plan"]["entries"].as_array().unwrap();
     assert_eq!(entries[0]["content"], "Write it");
     assert_eq!(entries[0]["status"], "in_progress");
     assert_eq!(entries[1]["status"], "pending");
     assert!(
-        updates(&client, "tool_call_update")[0]
+        updates(&client, "tool_call_update")[1]
             .to_string()
             .contains("todos remaining")
     );
@@ -1265,616 +1138,505 @@ async fn a_cancel_during_an_mcp_call_ends_the_turn_promptly() {
     let model = fake_model(vec![tool_reply("echo", "{\"text\":\"x\"}", 1, 1)]).await;
     let mut client = Client::start(settings(&model));
     client.open(true).await;
-    client.mcp.hold_calls = true;
+    let params = words(&client, "echo x");
+    client.call("session/prompt", params).await;
+    client.until_tool_call().await;
     let started = std::time::Instant::now();
-    let cancelled = client
-        .prompt_and_cancel("echo x", Duration::from_millis(1500))
-        .await;
-    assert_eq!(
-        cancelled["result"]["stopReason"], "cancelled",
-        "{cancelled}"
-    );
-    assert!(started.elapsed() < Duration::from_secs(25));
+    client.cancel().await;
+    let cancelled = until_idle(&mut client).await;
+    assert_eq!(cancelled["stopReason"], "cancelled", "{cancelled}");
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
-mod version_2 {
-    use super::*;
+#[tokio::test]
+async fn a_client_that_asks_for_version_1_is_refused() {
+    let model = fake_model(Vec::<String>::new()).await;
+    let mut client = Client::start(settings(&model));
+    let refused = client
+        .call(
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32022, "{refused}");
+    assert_eq!(
+        refused["error"]["data"],
+        json!({"requested": 1, "supported": [2]}),
+        "{refused}"
+    );
+}
 
-    fn initialize() -> Value {
-        json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": {}})
-    }
+#[tokio::test]
+async fn a_prompt_is_answered_when_inserted_and_the_turn_is_reported() {
+    let model = fake_model(vec![
+        tool_reply("echo", "{\"text\":\"ping\"}", 1_000_000, 0),
+        text_reply("done", 1_000_000, 500_000),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    let init = client.call("initialize", initialize()).await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    assert_eq!(init["result"]["info"]["name"], "ducktory-agent");
+    let capabilities = &init["result"]["capabilities"]["session"];
+    assert!(capabilities["systemPrompt"].is_object(), "{init}");
+    assert!(capabilities["mcp"]["acp"].is_object(), "{init}");
+    let new = client.open(true).await;
+    let option = &new["result"]["configOptions"][0];
+    assert_eq!(option["configId"], "model", "{new}");
+    assert_eq!(option["currentValue"], "small");
 
-    fn servers(mcp: bool) -> Value {
-        if mcp {
-            json!([{"type": "acp", "name": "matara", "serverId": "srv-1"}])
-        } else {
-            json!([])
+    let answer = client
+        .call("session/prompt", words(&client, "use the tool"))
+        .await;
+    let message = answer["result"]["messageId"].clone();
+    assert!(message.is_string(), "{answer}");
+    let idle = until_idle(&mut client).await;
+    assert_eq!(idle["stopReason"], "end_turn", "{idle}");
+    assert!(idle.get("usage").is_none(), "{idle}");
+    assert_eq!(
+        kinds(&client),
+        [
+            "user_message",
+            "running",
+            "usage_update",
+            "tool_call_update in_progress",
+            "tool_call_update completed",
+            "agent_message_chunk",
+            "usage_update",
+            "idle",
+        ]
+    );
+    assert_eq!(updates(&client, "user_message")[0]["messageId"], message);
+    assert!(updates(&client, "agent_message_chunk")[0]["messageId"].is_string());
+    assert_eq!(client.said(), "done");
+    assert_eq!(client.costs(), vec![1.0, 3.0]);
+    assert_eq!(client.used(), vec![1_000_000, 1_000_000]);
+    let methods: Vec<&str> = client
+        .mcp_calls
+        .iter()
+        .map(|c| c["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(methods, ["tools/list", "tools/call"]);
+    let requests = model.requests.lock().unwrap().clone();
+    assert!(requests[0].to_string().contains("You are on Station S."));
+    assert!(requests[1].to_string().contains("echo: ping"));
+}
+
+#[tokio::test]
+async fn the_model_is_chosen_before_the_first_prompt() {
+    let model = fake_model(vec![text_reply("Hi", 1_000_000, 0)]).await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    let unknown = client
+        .call("session/set_config_option", model_is(&client, "nope"))
+        .await;
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    let set = client
+        .call("session/set_config_option", model_is(&client, "big"))
+        .await;
+    assert_eq!(set["result"]["configOptions"][0]["currentValue"], "big");
+    client.call("session/prompt", words(&client, "hi")).await;
+    until_idle(&mut client).await;
+    assert_eq!(model.requests.lock().unwrap()[0]["model"], "big");
+    assert_eq!(client.costs(), vec![10.0]);
+    let same = client
+        .call("session/set_config_option", model_is(&client, "big"))
+        .await;
+    assert!(same["result"].is_object(), "{same}");
+    let late = client
+        .call("session/set_config_option", model_is(&client, "small"))
+        .await;
+    assert_eq!(late["error"]["code"], -32602, "{late}");
+}
+
+#[tokio::test]
+async fn a_prompt_during_a_tool_call_is_inserted_before_the_next_model_request() {
+    let model = fake_model(vec![
+        tool_reply("echo", "{\"text\":\"ping\"}", 1, 1),
+        text_reply("done", 1, 1),
+    ])
+    .await;
+    let dir = fresh_dir();
+    let mut client = Client::start(settings_in(&model, &dir));
+    client.open(true).await;
+    client.call("session/prompt", words(&client, "first")).await;
+    let call = loop {
+        let line = client.lines.next_line().await.unwrap().unwrap();
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] != "mcp/message" {
+            client.notifications.push(message);
+            continue;
         }
-    }
-
-    async fn open(client: &mut Client, mcp: bool) -> Value {
-        let init = client.call("initialize", initialize()).await;
-        assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
-        let new = client
-            .call(
-                "session/new",
-                json!({
-                    "cwd": "/workspace",
-                    "mcpServers": servers(mcp),
-                    "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "You are on Station S."}]}
-                }),
-            )
-            .await;
-        client.session = new["result"]["sessionId"].as_str().unwrap().to_string();
-        new
-    }
-
-    async fn resume(client: &mut Client, id: &str, replay: bool) -> Value {
-        client.call("initialize", initialize()).await;
-        client.session = id.to_string();
-        let mut params = json!({"sessionId": id, "cwd": "/workspace", "mcpServers": []});
-        if replay {
-            params["replayFrom"] = json!({"type": "start"});
+        if message["params"]["method"] == "tools/call" {
+            break message;
         }
-        client.call("session/resume", params).await
+        let reply = client.mcp(&message["params"]);
+        client
+            .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
+            .await;
+    };
+    let params = words(&client, "kumquat");
+    let steered = ask(&mut client, "session/prompt", params).await;
+    let quiet = Duration::from_millis(500);
+    while let Ok(line) = tokio::time::timeout(quiet, client.lines.next_line()).await {
+        let message: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+        assert_ne!(message["id"], steered, "{message}");
     }
+    client.notifications.clear();
+    let reply = client.mcp(&call["params"]);
+    client
+        .send(json!({"jsonrpc": "2.0", "id": call["id"], "result": reply}))
+        .await;
+    let heard = until_answer(&mut client, steered).await;
+    let message = heard.last().unwrap()["result"]["messageId"].clone();
+    assert!(message.is_string());
+    assert_eq!(kinds(&client), ["tool_call_update completed"]);
+    let idle = until_idle(&mut client).await;
+    assert_eq!(idle["stopReason"], "end_turn", "{idle}");
+    assert_eq!(
+        kinds(&client),
+        [
+            "tool_call_update completed",
+            "user_message",
+            "agent_message_chunk",
+            "usage_update",
+            "idle",
+        ]
+    );
+    assert_eq!(updates(&client, "user_message")[0]["messageId"], message);
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[0].to_string().contains("kumquat"));
+    let sent = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(sent[sent.len() - 2]["role"], "tool", "{}", requests[1]);
+    assert!(sent[sent.len() - 1].to_string().contains("kumquat"));
+    let saved = client.session.clone();
+    client.child.kill().await.unwrap();
 
-    async fn next(client: &mut Client) -> Value {
-        loop {
-            let line = tokio::time::timeout(Duration::from_secs(20), client.lines.next_line())
-                .await
-                .expect("the agent answers")
-                .unwrap()
-                .expect("the agent is still running");
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if message["method"] != "mcp/message" {
-                return message;
-            }
-            client.mcp_calls.push(message["params"].clone());
-            let reply = client.mcp(&message["params"]);
-            client
-                .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
-                .await;
+    let second = fake_model(Vec::<String>::new()).await;
+    let mut after = Client::start(settings_in(&second, &dir));
+    after.replay(&saved).await;
+    assert_eq!(
+        kinds(&after),
+        [
+            "user_message",
+            "tool_call_update in_progress",
+            "tool_call_update completed",
+            "user_message",
+            "agent_message",
+            "replay_complete",
+            "idle",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn new_mcp_servers_from_a_resume_apply_before_a_waiting_prompt() {
+    let model = fake_model(vec![
+        tool_reply("echo", "{\"text\":\"ping\"}", 1, 1),
+        text_reply("done", 1, 1),
+        text_reply("again", 1, 1),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(true).await;
+    client.call("session/prompt", words(&client, "first")).await;
+    let call = loop {
+        let line = client.lines.next_line().await.unwrap().unwrap();
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] != "mcp/message" {
+            continue;
         }
-    }
-
-    async fn until(client: &mut Client, last: impl Fn(&Value) -> bool) -> Vec<Value> {
-        let mut heard = Vec::new();
-        loop {
-            let message = next(client).await;
-            let done = last(&message);
-            if message.get("method").is_some() {
-                client.notifications.push(message.clone());
-            }
-            heard.push(message);
-            if done {
-                return heard;
-            }
+        if message["params"]["method"] == "tools/call" {
+            break message;
         }
-    }
-
-    async fn until_idle(client: &mut Client) -> Value {
-        let heard = until(client, |m| m["params"]["update"]["state"] == "idle").await;
-        heard.last().unwrap()["params"]["update"].clone()
-    }
-
-    async fn until_answer(client: &mut Client, id: u64) -> Vec<Value> {
-        until(client, |m| m.get("method").is_none() && m["id"] == id).await
-    }
-
-    async fn ask(client: &mut Client, method: &str, params: Value) -> u64 {
-        client.next += 1;
-        let id = client.next;
+        let reply = client.mcp(&message["params"]);
         client
-            .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
             .await;
-        id
-    }
-
-    async fn requested(model: &Model, count: usize) {
-        while model.requests.lock().unwrap().len() < count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    fn words(client: &Client, text: &str) -> Value {
-        json!({"sessionId": client.session, "prompt": [{"type": "text", "text": text}]})
-    }
-
-    fn model_is(client: &Client, value: &str) -> Value {
-        json!({"sessionId": client.session, "configId": "model", "type": "id", "value": value})
-    }
-
-    fn kinds(client: &Client) -> Vec<String> {
-        client
-            .notifications
-            .iter()
-            .map(|n| {
-                let update = &n["params"]["update"];
-                let kind = update["sessionUpdate"].as_str().unwrap();
-                match update["state"].as_str() {
-                    Some(state) => state.to_string(),
-                    None => match update["status"].as_str() {
-                        Some(status) => format!("{kind} {status}"),
-                        None => kind.to_string(),
-                    },
-                }
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn a_prompt_is_answered_when_inserted_and_the_turn_is_reported() {
-        let model = fake_model(vec![
-            tool_reply("echo", "{\"text\":\"ping\"}", 1_000_000, 0),
-            text_reply("done", 1_000_000, 500_000),
-        ])
+    };
+    let resumed = client
+        .call(
+            "session/resume",
+            json!({"sessionId": client.session, "cwd": "/workspace", "mcpServers": [{"type": "acp", "name": "matara", "serverId": "srv-2"}]}),
+        )
         .await;
-        let mut client = Client::start(settings(&model));
-        let init = client.call("initialize", initialize()).await;
-        assert_eq!(init["result"]["protocolVersion"], 2);
-        assert_eq!(init["result"]["info"]["name"], "ducktory-agent");
-        let capabilities = &init["result"]["capabilities"]["session"];
-        assert!(capabilities["systemPrompt"].is_object(), "{init}");
-        assert!(capabilities["mcp"]["acp"].is_object(), "{init}");
-        let new = open(&mut client, true).await;
-        let option = &new["result"]["configOptions"][0];
-        assert_eq!(option["configId"], "model", "{new}");
-        assert_eq!(option["currentValue"], "small");
-
-        let answer = client
-            .call("session/prompt", words(&client, "use the tool"))
-            .await;
-        let message = answer["result"]["messageId"].clone();
-        assert!(message.is_string(), "{answer}");
-        let idle = until_idle(&mut client).await;
-        assert_eq!(idle["stopReason"], "end_turn", "{idle}");
-        assert!(idle.get("usage").is_none(), "{idle}");
-        assert_eq!(
-            kinds(&client),
-            [
-                "user_message",
-                "running",
-                "usage_update",
-                "tool_call_update in_progress",
-                "tool_call_update completed",
-                "agent_message_chunk",
-                "usage_update",
-                "idle",
-            ]
-        );
-        assert_eq!(updates(&client, "user_message")[0]["messageId"], message);
-        assert!(updates(&client, "agent_message_chunk")[0]["messageId"].is_string());
-        assert_eq!(client.said(), "done");
-        assert_eq!(client.costs(), vec![1.0, 3.0]);
-        assert_eq!(client.used(), vec![1_000_000, 1_000_000]);
-        let methods: Vec<&str> = client
-            .mcp_calls
-            .iter()
-            .map(|c| c["method"].as_str().unwrap())
-            .collect();
-        assert_eq!(methods, ["tools/list", "tools/call"]);
-        let requests = model.requests.lock().unwrap().clone();
-        assert!(requests[0].to_string().contains("You are on Station S."));
-        assert!(requests[1].to_string().contains("echo: ping"));
-    }
-
-    #[tokio::test]
-    async fn the_model_is_chosen_before_the_first_prompt() {
-        let model = fake_model(vec![text_reply("Hi", 1_000_000, 0)]).await;
-        let mut client = Client::start(settings(&model));
-        open(&mut client, false).await;
-        let unknown = client
-            .call("session/set_config_option", model_is(&client, "nope"))
-            .await;
-        assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
-        let set = client
-            .call("session/set_config_option", model_is(&client, "big"))
-            .await;
-        assert_eq!(set["result"]["configOptions"][0]["currentValue"], "big");
-        client.call("session/prompt", words(&client, "hi")).await;
-        until_idle(&mut client).await;
-        assert_eq!(model.requests.lock().unwrap()[0]["model"], "big");
-        assert_eq!(client.costs(), vec![10.0]);
-        let same = client
-            .call("session/set_config_option", model_is(&client, "big"))
-            .await;
-        assert!(same["result"].is_object(), "{same}");
-        let late = client
-            .call("session/set_config_option", model_is(&client, "small"))
-            .await;
-        assert_eq!(late["error"]["code"], -32602, "{late}");
-    }
-
-    #[tokio::test]
-    async fn a_prompt_during_a_tool_call_is_inserted_before_the_next_model_request() {
-        let model = fake_model(vec![
-            tool_reply("echo", "{\"text\":\"ping\"}", 1, 1),
-            text_reply("done", 1, 1),
-        ])
+    assert!(resumed["result"].is_object(), "{resumed}");
+    let params = words(&client, "kumquat");
+    let second = ask(&mut client, "session/prompt", params).await;
+    let reply = client.mcp(&call["params"]);
+    client
+        .send(json!({"jsonrpc": "2.0", "id": call["id"], "result": reply}))
         .await;
-        let dir = fresh_dir();
-        let mut client = Client::start(settings_in(&model, &dir));
-        open(&mut client, true).await;
-        client.call("session/prompt", words(&client, "first")).await;
-        let call = loop {
-            let line = client.lines.next_line().await.unwrap().unwrap();
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if message["method"] != "mcp/message" {
-                client.notifications.push(message);
-                continue;
-            }
-            if message["params"]["method"] == "tools/call" {
-                break message;
-            }
-            let reply = client.mcp(&message["params"]);
-            client
-                .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
-                .await;
-        };
-        let params = words(&client, "kumquat");
-        let steered = ask(&mut client, "session/prompt", params).await;
-        let quiet = Duration::from_millis(500);
-        while let Ok(line) = tokio::time::timeout(quiet, client.lines.next_line()).await {
-            let message: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
-            assert_ne!(message["id"], steered, "{message}");
-        }
-        client.notifications.clear();
-        let reply = client.mcp(&call["params"]);
-        client
-            .send(json!({"jsonrpc": "2.0", "id": call["id"], "result": reply}))
-            .await;
-        let heard = until_answer(&mut client, steered).await;
-        let message = heard.last().unwrap()["result"]["messageId"].clone();
-        assert!(message.is_string());
-        assert_eq!(kinds(&client), ["tool_call_update completed"]);
-        let idle = until_idle(&mut client).await;
-        assert_eq!(idle["stopReason"], "end_turn", "{idle}");
-        assert_eq!(
-            kinds(&client),
-            [
-                "tool_call_update completed",
-                "user_message",
-                "agent_message_chunk",
-                "usage_update",
-                "idle",
-            ]
-        );
-        assert_eq!(updates(&client, "user_message")[0]["messageId"], message);
-        let requests = model.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 2);
-        assert!(!requests[0].to_string().contains("kumquat"));
-        let sent = requests[1]["messages"].as_array().unwrap();
-        assert_eq!(sent[sent.len() - 2]["role"], "tool", "{}", requests[1]);
-        assert!(sent[sent.len() - 1].to_string().contains("kumquat"));
-        let saved = client.session.clone();
-        client.child.kill().await.unwrap();
+    let heard = until_answer(&mut client, second).await;
+    assert_eq!(
+        heard[heard.len() - 2]["params"]["update"]["stopReason"],
+        "end_turn"
+    );
+    until_idle(&mut client).await;
+    assert_eq!(client.mcp_calls.last().unwrap()["serverId"], "srv-2");
+    let requests = model.requests.lock().unwrap().clone();
+    assert!(!requests[1].to_string().contains("kumquat"));
+    assert!(requests[2].to_string().contains("kumquat"));
+}
 
-        let second = fake_model(Vec::<String>::new()).await;
-        let mut after = Client::start(settings_in(&second, &dir));
-        resume(&mut after, &saved, true).await;
-        assert_eq!(
-            kinds(&after),
-            [
-                "user_message",
-                "tool_call_update in_progress",
-                "tool_call_update completed",
-                "user_message",
-                "agent_message",
-                "replay_complete",
-                "idle",
-            ]
-        );
-    }
+#[tokio::test]
+async fn a_prompt_during_the_final_answer_continues_the_same_work() {
+    let model = fake_model(vec![
+        Reply::After(Duration::from_millis(600), text_reply("one", 1, 1)),
+        Reply::Sse(text_reply("two", 1, 1)),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    client.call("session/prompt", words(&client, "first")).await;
+    requested(&model, 1).await;
+    let params = words(&client, "kumquat");
+    let second = ask(&mut client, "session/prompt", params).await;
+    let heard = until_answer(&mut client, second).await;
+    assert!(heard.last().unwrap()["result"]["messageId"].is_string());
+    let idle = until_idle(&mut client).await;
+    assert_eq!(idle["stopReason"], "end_turn", "{idle}");
+    let states: Vec<String> = kinds(&client)
+        .into_iter()
+        .filter(|kind| ["running", "user_message", "idle"].contains(&kind.as_str()))
+        .collect();
+    assert_eq!(states, ["user_message", "running", "user_message", "idle"]);
+    assert_eq!(client.said(), "onetwo");
+    let requests = model.requests.lock().unwrap().clone();
+    assert!(!requests[0].to_string().contains("kumquat"));
+    assert!(requests[1].to_string().contains("kumquat"));
+}
 
-    #[tokio::test]
-    async fn new_mcp_servers_from_a_resume_apply_before_a_waiting_prompt() {
-        let model = fake_model(vec![
-            tool_reply("echo", "{\"text\":\"ping\"}", 1, 1),
-            text_reply("done", 1, 1),
-            text_reply("again", 1, 1),
-        ])
+#[tokio::test]
+async fn a_cancel_ends_the_work_as_cancelled_and_refuses_waiting_prompts() {
+    let model = fake_model(vec![
+        Reply::After(Duration::from_secs(30), text_reply("too late", 1, 1)),
+        Reply::Sse(text_reply("after", 1, 1)),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    client.call("session/prompt", words(&client, "first")).await;
+    requested(&model, 1).await;
+    let params = words(&client, "persimmon");
+    let held = ask(&mut client, "session/prompt", params).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    client
+        .send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": client.session}}))
         .await;
-        let mut client = Client::start(settings(&model));
-        open(&mut client, true).await;
-        client.call("session/prompt", words(&client, "first")).await;
-        let call = loop {
-            let line = client.lines.next_line().await.unwrap().unwrap();
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if message["method"] != "mcp/message" {
-                continue;
-            }
-            if message["params"]["method"] == "tools/call" {
-                break message;
-            }
-            let reply = client.mcp(&message["params"]);
-            client
-                .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": reply}))
-                .await;
-        };
-        let resumed = client
-            .call(
-                "session/resume",
-                json!({"sessionId": client.session, "cwd": "/workspace", "mcpServers": [{"type": "acp", "name": "matara", "serverId": "srv-2"}]}),
-            )
-            .await;
-        assert!(resumed["result"].is_object(), "{resumed}");
-        let params = words(&client, "kumquat");
-        let second = ask(&mut client, "session/prompt", params).await;
-        let reply = client.mcp(&call["params"]);
-        client
-            .send(json!({"jsonrpc": "2.0", "id": call["id"], "result": reply}))
-            .await;
-        let heard = until_answer(&mut client, second).await;
-        assert_eq!(
-            heard[heard.len() - 2]["params"]["update"]["stopReason"],
-            "end_turn"
-        );
-        until_idle(&mut client).await;
-        assert_eq!(client.mcp_calls.last().unwrap()["serverId"], "srv-2");
-        let requests = model.requests.lock().unwrap().clone();
-        assert!(!requests[1].to_string().contains("kumquat"));
-        assert!(requests[2].to_string().contains("kumquat"));
-    }
+    let heard = until_answer(&mut client, held).await;
+    assert_eq!(heard.last().unwrap()["error"]["code"], -32800);
+    let idle = until_idle(&mut client).await;
+    assert_eq!(idle["stopReason"], "cancelled", "{idle}");
+    client.call("session/prompt", words(&client, "next")).await;
+    let idle = until_idle(&mut client).await;
+    assert_eq!(idle["stopReason"], "end_turn", "{idle}");
+    assert_eq!(client.said(), "after");
+    assert!(
+        !model.requests.lock().unwrap()[1]
+            .to_string()
+            .contains("persimmon")
+    );
+}
 
-    #[tokio::test]
-    async fn a_prompt_during_the_final_answer_continues_the_same_work() {
-        let model = fake_model(vec![
-            Reply::After(Duration::from_millis(600), text_reply("one", 1, 1)),
-            Reply::Sse(text_reply("two", 1, 1)),
-        ])
+#[tokio::test]
+async fn a_repeated_idempotency_key_does_not_insert_a_prompt_twice() {
+    let dir = fresh_dir();
+    let model = fake_model(vec![Reply::After(
+        Duration::from_millis(500),
+        text_reply("once", 1, 1),
+    )])
+    .await;
+    let mut client = Client::start(settings_in(&model, &dir));
+    client.open(false).await;
+    let mut params = words(&client, "go");
+    params["idempotencyKey"] = json!("key-1");
+    let first = client.call("session/prompt", params.clone()).await;
+    let during = client.call("session/prompt", params.clone()).await;
+    assert_eq!(
+        during["result"]["messageId"], first["result"]["messageId"],
+        "{during}"
+    );
+    until_idle(&mut client).await;
+    let session = client.session.clone();
+    client.child.kill().await.unwrap();
+
+    let mut client = Client::start(settings_in(&model, &dir));
+    client.resume(&session, false).await;
+    let later = client.call("session/prompt", params).await;
+    assert_eq!(
+        later["result"]["messageId"], first["result"]["messageId"],
+        "{later}"
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_process_resumes_the_session_and_replays_it_when_asked() {
+    let dir = fresh_dir();
+    let first = fake_model(vec![
+        tool_reply("echo", "{\"text\":\"x\"}", 1_000_000, 0),
+        text_reply("Blue.", 1_000_000, 0),
+    ])
+    .await;
+    let mut before = Client::start(settings_in(&first, &dir));
+    before.open(true).await;
+    let answer = before
+        .call("session/prompt", words(&before, "What color?"))
         .await;
-        let mut client = Client::start(settings(&model));
-        open(&mut client, false).await;
-        client.call("session/prompt", words(&client, "first")).await;
-        requested(&model, 1).await;
-        let params = words(&client, "kumquat");
-        let second = ask(&mut client, "session/prompt", params).await;
-        let heard = until_answer(&mut client, second).await;
-        assert!(heard.last().unwrap()["result"]["messageId"].is_string());
-        let idle = until_idle(&mut client).await;
-        assert_eq!(idle["stopReason"], "end_turn", "{idle}");
-        let states: Vec<String> = kinds(&client)
-            .into_iter()
-            .filter(|kind| ["running", "user_message", "idle"].contains(&kind.as_str()))
-            .collect();
-        assert_eq!(states, ["user_message", "running", "user_message", "idle"]);
-        assert_eq!(client.said(), "onetwo");
-        let requests = model.requests.lock().unwrap().clone();
-        assert!(!requests[0].to_string().contains("kumquat"));
-        assert!(requests[1].to_string().contains("kumquat"));
-    }
+    until_idle(&mut before).await;
+    let id = before.session.clone();
+    before.child.kill().await.unwrap();
 
-    #[tokio::test]
-    async fn a_cancel_ends_the_work_as_cancelled_and_refuses_waiting_prompts() {
-        let model = fake_model(vec![
-            Reply::After(Duration::from_secs(30), text_reply("too late", 1, 1)),
-            Reply::Sse(text_reply("after", 1, 1)),
-        ])
+    let second = fake_model(vec![text_reply("Still blue.", 1_000_000, 0)]).await;
+    let mut quiet = Client::start(settings_in(&second, &dir));
+    let resumed = quiet.resume(&id, false).await;
+    assert_eq!(resumed["result"]["configOptions"][0]["configId"], "model");
+    assert_eq!(kinds(&quiet), ["idle"]);
+    assert!(
+        updates(&quiet, "state_update")[0]
+            .get("stopReason")
+            .is_none()
+    );
+    quiet.child.kill().await.unwrap();
+
+    let mut after = Client::start(settings_in(&second, &dir));
+    let resumed = after.replay(&id).await;
+    assert!(resumed["result"].is_object(), "{resumed}");
+    assert_eq!(
+        kinds(&after),
+        [
+            "user_message",
+            "tool_call_update in_progress",
+            "tool_call_update completed",
+            "agent_message",
+            "replay_complete",
+            "idle",
+        ]
+    );
+    assert_eq!(
+        updates(&after, "user_message")[0]["messageId"],
+        answer["result"]["messageId"]
+    );
+    assert_eq!(
+        updates(&after, "agent_message")[0]["content"][0]["text"],
+        "Blue."
+    );
+    after
+        .call("session/prompt", words(&after, "And now?"))
         .await;
-        let mut client = Client::start(settings(&model));
-        open(&mut client, false).await;
-        client.call("session/prompt", words(&client, "first")).await;
-        requested(&model, 1).await;
-        let params = words(&client, "persimmon");
-        let held = ask(&mut client, "session/prompt", params).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        client
-            .send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": client.session}}))
-            .await;
-        let heard = until_answer(&mut client, held).await;
-        assert_eq!(heard.last().unwrap()["error"]["code"], -32800);
-        let idle = until_idle(&mut client).await;
-        assert_eq!(idle["stopReason"], "cancelled", "{idle}");
-        client.call("session/prompt", words(&client, "next")).await;
-        let idle = until_idle(&mut client).await;
-        assert_eq!(idle["stopReason"], "end_turn", "{idle}");
-        assert_eq!(client.said(), "after");
-        assert!(
-            !model.requests.lock().unwrap()[1]
-                .to_string()
-                .contains("persimmon")
-        );
-    }
+    until_idle(&mut after).await;
+    let request = second.requests.lock().unwrap()[0].to_string();
+    assert!(request.contains("What color?"), "{request}");
+    assert!(request.contains("You are on Station S."), "{request}");
+    assert_eq!(after.costs(), vec![3.0]);
+}
 
-    #[tokio::test]
-    async fn a_repeated_idempotency_key_does_not_insert_a_prompt_twice() {
-        let dir = fresh_dir();
-        let model = fake_model(vec![Reply::After(
-            Duration::from_millis(500),
-            text_reply("once", 1, 1),
-        )])
+#[tokio::test]
+async fn sessions_are_listed_and_closing_one_cancels_its_work() {
+    let model = fake_model(vec![Reply::After(
+        Duration::from_secs(30),
+        text_reply("too late", 1, 1),
+    )])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(false).await;
+    let id = client.session.clone();
+    let listed = client.call("session/list", json!({})).await;
+    assert_eq!(listed["result"]["sessions"][0]["sessionId"], id, "{listed}");
+    assert_eq!(listed["result"]["sessions"][0]["cwd"], "/workspace");
+    client.call("session/prompt", words(&client, "go")).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let close = ask(&mut client, "session/close", json!({"sessionId": id})).await;
+    let heard = until_answer(&mut client, close).await;
+    assert!(heard.last().unwrap()["result"].is_object());
+    assert_eq!(
+        heard[heard.len() - 2]["params"]["update"]["stopReason"],
+        "cancelled"
+    );
+    let gone = client.call("session/prompt", words(&client, "go")).await;
+    assert_eq!(gone["error"]["code"], -32002, "{gone}");
+    assert_eq!(gone["error"]["data"]["sessionId"], id, "{gone}");
+    let back = client
+        .call(
+            "session/resume",
+            json!({"sessionId": id, "cwd": "/workspace", "mcpServers": []}),
+        )
         .await;
-        let mut client = Client::start(settings_in(&model, &dir));
-        open(&mut client, false).await;
-        let mut params = words(&client, "go");
-        params["idempotencyKey"] = json!("key-1");
-        let first = client.call("session/prompt", params.clone()).await;
-        let during = client.call("session/prompt", params.clone()).await;
-        assert_eq!(
-            during["result"]["messageId"], first["result"]["messageId"],
-            "{during}"
-        );
-        until_idle(&mut client).await;
-        let session = client.session.clone();
-        client.child.kill().await.unwrap();
-
-        let mut client = Client::start(settings_in(&model, &dir));
-        resume(&mut client, &session, false).await;
-        let later = client.call("session/prompt", params).await;
-        assert_eq!(
-            later["result"]["messageId"], first["result"]["messageId"],
-            "{later}"
-        );
-        assert_eq!(model.requests.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_new_process_resumes_the_session_and_replays_it_when_asked() {
-        let dir = fresh_dir();
-        let first = fake_model(vec![
-            tool_reply("echo", "{\"text\":\"x\"}", 1_000_000, 0),
-            text_reply("Blue.", 1_000_000, 0),
-        ])
+    assert!(back["result"].is_object(), "{back}");
+    let missing = client
+        .call(
+            "session/resume",
+            json!({"sessionId": "0123abcd", "cwd": "/workspace", "mcpServers": []}),
+        )
         .await;
-        let mut before = Client::start(settings_in(&first, &dir));
-        open(&mut before, true).await;
-        let answer = before
-            .call("session/prompt", words(&before, "What color?"))
-            .await;
-        until_idle(&mut before).await;
-        let id = before.session.clone();
-        before.child.kill().await.unwrap();
-
-        let second = fake_model(vec![text_reply("Still blue.", 1_000_000, 0)]).await;
-        let mut quiet = Client::start(settings_in(&second, &dir));
-        let resumed = resume(&mut quiet, &id, false).await;
-        assert_eq!(resumed["result"]["configOptions"][0]["configId"], "model");
-        assert_eq!(kinds(&quiet), ["idle"]);
-        assert!(
-            updates(&quiet, "state_update")[0]
-                .get("stopReason")
-                .is_none()
-        );
-        quiet.child.kill().await.unwrap();
-
-        let mut after = Client::start(settings_in(&second, &dir));
-        let resumed = resume(&mut after, &id, true).await;
-        assert!(resumed["result"].is_object(), "{resumed}");
-        assert_eq!(
-            kinds(&after),
-            [
-                "user_message",
-                "tool_call_update in_progress",
-                "tool_call_update completed",
-                "agent_message",
-                "replay_complete",
-                "idle",
-            ]
-        );
-        assert_eq!(
-            updates(&after, "user_message")[0]["messageId"],
-            answer["result"]["messageId"]
-        );
-        assert_eq!(
-            updates(&after, "agent_message")[0]["content"][0]["text"],
-            "Blue."
-        );
-        after
-            .call("session/prompt", words(&after, "And now?"))
-            .await;
-        until_idle(&mut after).await;
-        let request = second.requests.lock().unwrap()[0].to_string();
-        assert!(request.contains("What color?"), "{request}");
-        assert!(request.contains("You are on Station S."), "{request}");
-        assert_eq!(after.costs(), vec![3.0]);
-    }
-
-    #[tokio::test]
-    async fn sessions_are_listed_and_closing_one_cancels_its_work() {
-        let model = fake_model(vec![Reply::After(
-            Duration::from_secs(30),
-            text_reply("too late", 1, 1),
-        )])
+    assert_eq!(missing["error"]["code"], -32002, "{missing}");
+    let relative = client
+        .call("session/list", json!({"cwd": "workspace"}))
         .await;
-        let mut client = Client::start(settings(&model));
-        open(&mut client, false).await;
-        let id = client.session.clone();
-        let listed = client.call("session/list", json!({})).await;
-        assert_eq!(listed["result"]["sessions"][0]["sessionId"], id, "{listed}");
-        assert_eq!(listed["result"]["sessions"][0]["cwd"], "/workspace");
-        client.call("session/prompt", words(&client, "go")).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let close = ask(&mut client, "session/close", json!({"sessionId": id})).await;
-        let heard = until_answer(&mut client, close).await;
-        assert!(heard.last().unwrap()["result"].is_object());
-        assert_eq!(
-            heard[heard.len() - 2]["params"]["update"]["stopReason"],
-            "cancelled"
-        );
-        let gone = client.call("session/prompt", words(&client, "go")).await;
-        assert_eq!(gone["error"]["code"], -32002, "{gone}");
-        assert_eq!(gone["error"]["data"]["sessionId"], id, "{gone}");
-        let back = client
-            .call(
-                "session/resume",
-                json!({"sessionId": id, "cwd": "/workspace", "mcpServers": []}),
-            )
-            .await;
-        assert!(back["result"].is_object(), "{back}");
-        let missing = client
-            .call(
-                "session/resume",
-                json!({"sessionId": "0123abcd", "cwd": "/workspace", "mcpServers": []}),
-            )
-            .await;
-        assert_eq!(missing["error"]["code"], -32002, "{missing}");
-        let relative = client
-            .call("session/list", json!({"cwd": "workspace"}))
-            .await;
-        assert_eq!(relative["error"]["code"], -32602, "{relative}");
-    }
+    assert_eq!(relative["error"]["code"], -32602, "{relative}");
+}
 
-    #[tokio::test]
-    async fn idle_says_why_the_work_stopped() {
-        let tool = tool_reply("echo", "{\"text\":\"x\"}", 1, 1);
-        let model = fake_model(vec![
-            Reply::Status(
-                400,
-                json!({"error": {"message": "upstream says no"}}).to_string(),
-            ),
-            Reply::Sse(tool.clone()),
-            Reply::Sse(tool),
-        ])
+#[tokio::test]
+async fn idle_says_why_the_work_stopped() {
+    let tool = tool_reply("echo", "{\"text\":\"x\"}", 1, 1);
+    let model = fake_model(vec![
+        Reply::Status(
+            400,
+            json!({"error": {"message": "upstream says no"}}).to_string(),
+        ),
+        Reply::Sse(tool.clone()),
+        Reply::Sse(tool),
+    ])
+    .await;
+    let mut env = settings(&model);
+    env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
+    env.push(("DUCKTORY_MAX_MODEL_CALLS", "2".into()));
+    let mut client = Client::start(env);
+    client.open(true).await;
+    client.call("session/prompt", words(&client, "one")).await;
+    let failed = until_idle(&mut client).await;
+    assert_eq!(failed["stopReason"], "error", "{failed}");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("model call failed"),
+        "{failed}"
+    );
+    client.call("session/prompt", words(&client, "two")).await;
+    let limited = until_idle(&mut client).await;
+    assert_eq!(limited["stopReason"], "max_turn_requests", "{limited}");
+}
+
+#[tokio::test]
+async fn a_prompt_that_cannot_be_inserted_is_answered_with_the_reason() {
+    let model = fake_model(vec![text_reply("fine", 1, 1)]).await;
+    let mut client = Client::start(settings(&model));
+    client.mcp.fail_lists = 1;
+    client.open(true).await;
+    let first = client.call("session/prompt", words(&client, "one")).await;
+    let message = first["error"]["message"].as_str().unwrap();
+    assert!(message.contains("list is broken today"), "{first}");
+    let image = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": client.session, "prompt": [{"type": "image", "data": "", "mimeType": "image/png"}]}),
+        )
         .await;
-        let mut env = settings(&model);
-        env.retain(|(name, _)| *name != "DUCKTORY_MAX_MODEL_CALLS");
-        env.push(("DUCKTORY_MAX_MODEL_CALLS", "2".into()));
-        let mut client = Client::start(env);
-        open(&mut client, true).await;
-        client.call("session/prompt", words(&client, "one")).await;
-        let failed = until_idle(&mut client).await;
-        assert_eq!(failed["stopReason"], "error", "{failed}");
-        assert!(
-            failed["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("model call failed"),
-            "{failed}"
-        );
-        client.call("session/prompt", words(&client, "two")).await;
-        let limited = until_idle(&mut client).await;
-        assert_eq!(limited["stopReason"], "max_turn_requests", "{limited}");
-    }
-
-    #[tokio::test]
-    async fn a_prompt_that_cannot_be_inserted_is_answered_with_the_reason() {
-        let model = fake_model(vec![text_reply("fine", 1, 1)]).await;
-        let mut client = Client::start(settings(&model));
-        client.mcp.fail_lists = 1;
-        open(&mut client, true).await;
-        let first = client.call("session/prompt", words(&client, "one")).await;
-        let message = first["error"]["message"].as_str().unwrap();
-        assert!(message.contains("list is broken today"), "{first}");
-        let image = client
-            .call(
-                "session/prompt",
-                json!({"sessionId": client.session, "prompt": [{"type": "image", "data": "", "mimeType": "image/png"}]}),
-            )
-            .await;
-        assert_eq!(image["error"]["code"], -32602, "{image}");
-        client
-            .call(
-                "session/prompt",
-                json!({"sessionId": client.session, "prompt": [{"type": "text", "text": "read "}, {"type": "resource_link", "name": "notes", "uri": "file:///workspace/notes.md"}]}),
-            )
-            .await;
-        until_idle(&mut client).await;
-        assert_eq!(client.said(), "fine");
-        let request = model.requests.lock().unwrap()[0].to_string();
-        assert!(
-            request.contains("read [notes](file:///workspace/notes.md)"),
-            "{request}"
-        );
-    }
+    assert_eq!(image["error"]["code"], -32602, "{image}");
+    client
+        .call(
+            "session/prompt",
+            json!({"sessionId": client.session, "prompt": [{"type": "text", "text": "read "}, {"type": "resource_link", "name": "notes", "uri": "file:///workspace/notes.md"}]}),
+        )
+        .await;
+    until_idle(&mut client).await;
+    assert_eq!(client.said(), "fine");
+    let request = model.requests.lock().unwrap()[0].to_string();
+    assert!(
+        request.contains("read [notes](file:///workspace/notes.md)"),
+        "{request}"
+    );
 }

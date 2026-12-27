@@ -507,7 +507,7 @@ impl Harness {
                 cancelled,
             )
             .await;
-            if !matches!(ended, Ok(Ended::Answered(_))) {
+            if !matches!(ended, Ok(Ended::Answered)) {
                 break ended;
             }
             match next_held(&self.held, &outbox, &self.stale, cancelled) {
@@ -520,7 +520,7 @@ impl Harness {
         state.session.agent = Some(agent);
         drop(state);
         let stop_reason = match ended {
-            Ok(Ended::Answered(_)) => StopReason::EndTurn,
+            Ok(Ended::Answered) => StopReason::EndTurn,
             Ok(Ended::Cancelled) => StopReason::Cancelled,
             Err(failed) => match failed.limit {
                 Some(Limit::Tokens) => StopReason::MaxTokens,
@@ -537,10 +537,7 @@ impl Harness {
 pub fn agent(shared: Shared) -> impl ConnectTo<Client> {
     let harness = Harness {
         state: Arc::new(Mutex::new(State {
-            session: Session {
-                phase: Phase::Ready,
-                ..Session::new(&shared.settings)
-            },
+            session: Session::new(&shared.settings),
             outbox: None,
             current: None,
             closing: false,
