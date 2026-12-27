@@ -7,6 +7,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 ### Added
 
 - Put Matara's address and the Worker's token in every Workbench (#25)
+- Answer ACP version 2 in the Ducktory Harness (#26)
 - `agent/start` may carry `inference`: the Ducktory Harness then uses the model an Extension offers at Matara instead of the configured one. `env_file`, `base_url` and `models` of `harnesses.ducktory` are optional. (#24)
 - `file/write` fetches an `https` URL and writes it as a file in a ready Workbench, whole or not at all. (#23)
 - The Claude Code Workbench image has the agent user's `~/.local/bin` first on `PATH`, for the agent and for `workbench/exec`. (#21)
@@ -31,6 +32,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Fixed
 
+- Keep what a failed Turn did in the Ducktory agent's history (#27)
 - The Ducktory agent: a failed or clashing MCP tool list fails that prompt with the reason instead of ending the session, and every page of `tools/list` is read. `session/cancel` ends the Turn and stops its commands. A command past its timeout, or left behind by a cancelled Turn, is killed with its children and its output so far is returned; a command that leaves a background process returns when it exits. Output keeps its end as well as its start, `read` takes an offset and length, and a refused `write` says why. The history is repaired after a cancel or error, an unchanged model is accepted after the first prompt, and errors say what happened. (#11)
 - `agent/start` starts a new agent when the last one has exited, and ends what it left in the container; before, it answered `{}` and started nothing. (#12)
 - The README lists every environment variable the Ducktory agent gets from the provider, and its examples name the offer `matara-workbench`.
