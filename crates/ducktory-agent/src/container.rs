@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{pin::Pin, time::Duration};
 
 use async_trait::async_trait;
@@ -19,7 +18,6 @@ const AFTER_EXIT: Duration = Duration::from_millis(300);
 const EXIT_CODE_WITHIN: Duration = Duration::from_secs(3);
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
 const TAG_VARIABLE: &str = "DUCKTORY_EXEC";
-static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Output {
@@ -94,7 +92,7 @@ impl Drop for KillOnDrop {
         );
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = signal_tagged(&docker, &container, &tag, Signal::Kill).await;
+                let _ = signal_tagged(&docker, &container, &[&tag], Signal::Kill).await;
             });
         }
     }
@@ -102,19 +100,21 @@ impl Drop for KillOnDrop {
 
 #[derive(Clone, Copy)]
 pub enum Signal {
+    None,
     Term,
     Kill,
 }
 
-const SIGNAL_SCRIPT: &str = "for p in /proc/[0-9]*; do pid=${p#/proc/}; [ \"$pid\" = \"$$\" ] && continue; if tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx \"DUCKTORY_EXEC=$1\"; then kill -\"$2\" \"$pid\" 2>/dev/null; fi; done";
+const SIGNAL_SCRIPT: &str = "signal=$1; shift; tags=$(printf 'DUCKTORY_EXEC=%s\\n' \"$@\"); found=0; for p in /proc/[0-9]*; do pid=${p#/proc/}; [ \"$pid\" = \"$$\" ] && continue; if tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qxF \"$tags\"; then kill -\"$signal\" \"$pid\" 2>/dev/null && found=$((found + 1)); fi; done; echo \"$found\"";
 
 async fn signal_tagged(
     docker: &bollard::Docker,
     container: &str,
-    tag: &str,
+    tags: &[&str],
     signal: Signal,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let signal = match signal {
+        Signal::None => "0",
         Signal::Term => "TERM",
         Signal::Kill => "KILL",
     };
@@ -122,9 +122,11 @@ async fn signal_tagged(
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         cmd: Some(
-            ["sh", "-c", SIGNAL_SCRIPT, "sh", tag, signal]
-                .map(String::from)
-                .to_vec(),
+            ["sh", "-c", SIGNAL_SCRIPT, "sh", signal]
+                .iter()
+                .chain(tags)
+                .map(|part| part.to_string())
+                .collect(),
         ),
         ..Default::default()
     };
@@ -132,18 +134,28 @@ async fn signal_tagged(
         .create_exec(container, options)
         .await
         .map_err(|e| e.to_string())?;
+    let (mut found, mut errors) = (String::new(), String::new());
     if let StartExecResults::Attached { mut output, .. } = docker
         .start_exec(&created.id, None)
         .await
         .map_err(|e| e.to_string())?
     {
-        while output.next().await.is_some() {}
+        while let Some(Ok(frame)) = output.next().await {
+            match frame {
+                LogOutput::StdOut { .. } => found.push_str(&frame.to_string()),
+                _ => errors.push_str(&frame.to_string()),
+            }
+        }
     }
-    Ok(())
+    found
+        .trim()
+        .parse()
+        .map_err(|_| format!("The processes cannot be signalled: {}", errors.trim()))
 }
 
 pub struct Exec {
     pub command: Vec<String>,
+    pub cwd: String,
     pub tag: String,
     pub input: bool,
     pub pty: bool,
@@ -203,11 +215,7 @@ impl Attached {
 }
 
 pub fn new_tag() -> String {
-    format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT_TAG.fetch_add(1, Ordering::Relaxed)
-    )
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 impl Container {
@@ -216,8 +224,8 @@ impl Container {
         Ok(Container { docker, id })
     }
 
-    pub async fn signal(&self, tag: &str, signal: Signal) -> Result<(), String> {
-        signal_tagged(&self.docker, &self.id, tag, signal).await
+    pub async fn signal(&self, tags: &[&str], signal: Signal) -> Result<usize, String> {
+        signal_tagged(&self.docker, &self.id, tags, signal).await
     }
 
     pub async fn attach(&self, exec: Exec) -> Result<(Attached, Input), String> {
@@ -226,7 +234,7 @@ impl Container {
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             tty: Some(exec.pty),
-            working_dir: Some(CWD.to_string()),
+            working_dir: Some(exec.cwd),
             env: Some(vec![format!("{TAG_VARIABLE}={}", exec.tag)]),
             cmd: Some(exec.command),
             ..Default::default()
@@ -267,9 +275,10 @@ impl Container {
         Ok((attached, input))
     }
 
-    pub async fn file(&self, path: &str) -> Result<Vec<u8>, String> {
+    pub async fn file(&self, path: &str, cwd: String) -> Result<Vec<u8>, String> {
         let exec = Exec {
             command: ["cat", "--", path].map(String::from).to_vec(),
+            cwd,
             tag: new_tag(),
             input: false,
             pty: false,
@@ -308,6 +317,7 @@ impl Container {
         let tag = new_tag();
         let exec = Exec {
             command,
+            cwd: CWD.into(),
             tag: tag.clone(),
             input: stdin.is_some(),
             pty: false,
@@ -335,7 +345,7 @@ impl Container {
             }
         };
         if timed_out {
-            let _ = self.signal(&tag, Signal::Kill).await;
+            let _ = self.signal(&[&tag], Signal::Kill).await;
         }
         guard.armed = false;
         let exit_code = tokio::time::timeout(EXIT_CODE_WITHIN, attached.exit_code())

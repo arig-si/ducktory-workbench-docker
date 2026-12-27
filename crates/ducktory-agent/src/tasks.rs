@@ -26,6 +26,7 @@ const READS_WITHIN: Duration = Duration::from_secs(10);
 const FILES_WITHIN: Duration = Duration::from_secs(120);
 const DRAWN_EVERY: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_secs(1);
+const LEFT_BEHIND_POLL: Duration = Duration::from_millis(200);
 
 const RUN: &str = "mkdir -p \"${3%/*}\" && exec > \"$3\" 2>&1 && cd -- \"$2\" && exec sh -c \"$1\"";
 const RUN_ON_A_TERMINAL: &str =
@@ -46,6 +47,11 @@ pub enum Change {
 }
 
 pub type Report = Box<dyn Fn(Change) + Send + Sync>;
+
+struct Open {
+    cwd: String,
+    report: Report,
+}
 
 struct Writing {
     bytes: Vec<u8>,
@@ -99,7 +105,7 @@ pub struct Tasks {
     last_id: tokio::sync::Mutex<Option<u64>>,
     tasks: Mutex<BTreeMap<u64, Arc<Task>>>,
     notices: Mutex<Vec<String>>,
-    report: Mutex<Option<Report>>,
+    open: Mutex<Option<Open>>,
 }
 
 struct KillInForeground {
@@ -111,7 +117,7 @@ impl Drop for KillInForeground {
     fn drop(&mut self) {
         if self.task.state() == State::Foreground {
             let (container, task) = (self.container.clone(), self.task.clone());
-            tokio::spawn(async move { container.signal(&task.tag, Signal::Kill).await });
+            tokio::spawn(async move { container.signal(&[&task.tag], Signal::Kill).await });
         }
     }
 }
@@ -141,12 +147,12 @@ impl Tasks {
             last_id: tokio::sync::Mutex::new(None),
             tasks: Mutex::default(),
             notices: Mutex::default(),
-            report: Mutex::default(),
+            open: Mutex::default(),
         })
     }
 
-    pub fn report_to(&self, report: Report) {
-        *self.report.lock().unwrap() = Some(report);
+    pub fn open(&self, cwd: String, report: Report) {
+        *self.open.lock().unwrap() = Some(Open { cwd, report });
     }
 
     pub fn prompt_waits(&self, waits: bool) {
@@ -168,19 +174,16 @@ impl Tasks {
     }
 
     pub async fn close(&self) {
-        let running: Vec<_> = self
-            .all()
-            .into_iter()
-            .filter(|task| !matches!(task.state(), State::Ended(_)))
-            .collect();
-        join_all(running.iter().map(|task| async {
-            if let Err(e) = self.container.signal(&task.tag, Signal::Kill).await {
-                eprintln!("Task {} cannot be killed: {e}", task.id);
+        let tasks = self.all();
+        if !tasks.is_empty() {
+            let tags: Vec<_> = tasks.iter().map(|task| task.tag.as_str()).collect();
+            if let Err(e) = self.container.signal(&tags, Signal::Kill).await {
+                eprintln!("The tasks cannot be killed: {e}");
             }
-            let _ = timeout(ENDS_WITHIN, task.ended()).await;
-        }))
-        .await;
-        *self.report.lock().unwrap() = None;
+            let ended = join_all(tasks.iter().map(|task| task.ended()));
+            let _ = timeout(ENDS_WITHIN, ended).await;
+        }
+        *self.open.lock().unwrap() = None;
         self.tasks.lock().unwrap().clear();
         self.take_notices();
     }
@@ -248,7 +251,7 @@ impl Tasks {
         let bytes = match (data, data_file) {
             (Some(data), None) => data.into_bytes(),
             (None, Some(path)) => {
-                let file = timeout(FILES_WITHIN, self.container.file(&path));
+                let file = timeout(FILES_WITHIN, self.container.file(&path, self.cwd()?));
                 tokio::select! {
                     file = file => file.map_err(|_| format!("{path} could not be read in time"))??,
                     _ = cancel.cancelled() => return Err("cancelled".into()),
@@ -283,21 +286,30 @@ impl Tasks {
         force: bool,
     ) -> Result<String, String> {
         let task = self.find(id)?;
-        if let State::Ended(code) = task.state() {
+        let before = task.state();
+        let signal = if force { Signal::Kill } else { Signal::Term };
+        let found = self.container.signal(&[&task.tag], signal).await?;
+        if let (State::Ended(code), 0) = (before, found) {
             return Ok(format!(
                 "Task {id} had already ended with {}.",
                 exit_code(code)
             ));
         }
-        let signal = if force { Signal::Kill } else { Signal::Term };
-        self.container.signal(&task.tag, signal).await?;
         tokio::select! {
-            _ = task.ended() => {}
+            _ = self.nothing_left(&task) => {}
             _ = sleep(ENDS_WITHIN) => {}
             _ = cancel.cancelled() => {}
         }
+        let left = self.container.signal(&[&task.tag], Signal::None).await?;
         Ok(match task.state() {
-            State::Ended(code) => format!("Task {id} ended with {}.", exit_code(code)),
+            State::Ended(code) if left == 0 => format!(
+                "Task {id} ended with {}; none of its processes run any more.",
+                exit_code(code)
+            ),
+            State::Ended(code) => format!(
+                "Task {id} ended with {}, but {left} of the processes it started still run. force: true kills them.",
+                exit_code(code)
+            ),
             _ if force => format!("Task {id} was killed but is still running."),
             _ => format!("Task {id} was asked to end and is still running. force: true kills it."),
         })
@@ -331,6 +343,18 @@ impl Tasks {
         format!("id\tstate\texit code\toutput\tcommand\n{}", rows.join("\n"))
     }
 
+    async fn nothing_left(&self, task: &Task) {
+        task.ended().await;
+        while self.container.signal(&[&task.tag], Signal::None).await != Ok(0) {
+            sleep(LEFT_BEHIND_POLL).await;
+        }
+    }
+
+    fn cwd(&self) -> Result<String, String> {
+        let open = self.open.lock().unwrap();
+        Ok(open.as_ref().ok_or("No session is open.")?.cwd.clone())
+    }
+
     fn all(&self) -> Vec<Arc<Task>> {
         self.tasks.lock().unwrap().values().cloned().collect()
     }
@@ -344,8 +368,8 @@ impl Tasks {
     }
 
     fn tell(&self, change: Change) {
-        if let Some(report) = self.report.lock().unwrap().as_ref() {
-            report(change);
+        if let Some(open) = self.open.lock().unwrap().as_ref() {
+            (open.report)(change);
         }
     }
 
@@ -368,9 +392,10 @@ impl Tasks {
     }
 
     fn end(&self, task: &Task, exit_code: Option<i64>) {
+        let tasks = self.tasks.lock().unwrap();
         task.state.send_modify(|state| {
             let was = std::mem::replace(state, State::Ended(exit_code));
-            if was == State::Background {
+            if was == State::Background && tasks.contains_key(&task.id) {
                 let code = exit_code.map_or(String::new(), |code| format!(" exit-code=\"{code}\""));
                 self.notices.lock().unwrap().push(format!(
                     "<background-task id=\"{}\"{code} output=\"{}\"/>",
@@ -440,6 +465,7 @@ impl Tasks {
         }
         let exec = Exec {
             command: line.into_iter().map(String::from).collect(),
+            cwd: self.cwd()?,
             tag: new_tag(),
             input: command.bg || command.pty,
             pty: command.pty,

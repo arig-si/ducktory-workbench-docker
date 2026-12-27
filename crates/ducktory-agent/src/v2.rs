@@ -77,6 +77,7 @@ struct Harness {
 }
 
 struct Setup {
+    cwd: String,
     servers: Vec<String>,
     system_prompt: Option<String>,
 }
@@ -114,6 +115,7 @@ fn setup(
         }
     };
     Ok(Setup {
+        cwd: cwd.display().to_string(),
         servers: ids,
         system_prompt,
     })
@@ -184,8 +186,13 @@ impl Harness {
     fn change_held<T>(&self, change: impl FnOnce(&mut VecDeque<Waiting>) -> T) -> T {
         let mut held = self.held.lock().unwrap();
         let result = change(&mut held);
-        self.tasks().prompt_waits(!held.is_empty());
+        self.tasks()
+            .prompt_waits(!held.is_empty() && !self.stale.load(Ordering::SeqCst));
         result
+    }
+
+    fn set_stale(&self, stale: bool) -> bool {
+        self.change_held(|_| self.stale.swap(stale, Ordering::SeqCst))
     }
 
     fn drop_held(&self) {
@@ -230,9 +237,9 @@ impl Harness {
         })
     }
 
-    fn report_tasks(&self, cx: ConnectionTo<Client>, outbox: Arc<Outbox>) {
+    fn open_tasks(&self, cwd: String, cx: ConnectionTo<Client>, outbox: Arc<Outbox>) {
         let harness = self.clone();
-        self.tasks().report_to(Box::new(move |change| {
+        let report = move |change| {
             let ended = matches!(change, Change::Ended { .. });
             let sent = match change {
                 Change::Backgrounded { id, command } => outbox.backgrounded(id, command),
@@ -247,7 +254,8 @@ impl Harness {
             if let Err(e) = sent.and(started) {
                 eprintln!("A task cannot be reported: {e}");
             }
-        }));
+        };
+        self.tasks().open(cwd, Box::new(report));
     }
 
     async fn start_by_itself(self) -> Result<(), Error> {
@@ -266,7 +274,7 @@ impl Harness {
 
     fn open(&self, state: &mut State, cx: ConnectionTo<Client>, id: String, setup: Setup) {
         let outbox = Outbox::new(cx.clone(), &self.shared.settings.data_dir, &id);
-        self.report_tasks(cx, outbox.clone());
+        self.open_tasks(setup.cwd, cx, outbox.clone());
         state.outbox = Some(outbox);
         let session = &mut state.session;
         session.id = id;
@@ -336,7 +344,7 @@ impl Harness {
             {
                 state.session.servers = setup.servers;
                 state.session.system_prompt = system_prompt;
-                self.stale.store(true, Ordering::SeqCst);
+                self.set_stale(true);
             }
         }
         state.session.resumed = true;
@@ -528,7 +536,7 @@ impl Harness {
 
     async fn turn(&self, cancelled: &mut watch::Receiver<u64>) -> Result<bool, Error> {
         let mut state = self.state.lock().await;
-        if self.stale.swap(false, Ordering::SeqCst) {
+        if self.set_stale(false) {
             state.session.agent = None;
         }
         let installed = state.session.agent.is_some();
@@ -589,6 +597,7 @@ impl Harness {
             }
             text = match self.next_prompt(&outbox, cancelled) {
                 Some(next) => next?,
+                None if !self.held.lock().unwrap().is_empty() => break ended,
                 None => match self.next_notices(cancelled) {
                     Some(notices) => notices,
                     None => break ended,

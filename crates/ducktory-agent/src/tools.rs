@@ -138,7 +138,7 @@ impl Workbench {
 
 #[tools]
 impl Workbench {
-    /// Run a shell command with sh -c in the Workbench. Returns what it wrote and its exit code. cwd is the directory it runs in (default /workspace). Every command is a task with an output file. With bg: true the answer comes at once, with the task's id and the path of its output file. A command still running after timeout_sec (default 120), or when a message arrives for you, is not killed: it goes on in the background and the answer has what it wrote so far. When a background task ends you are told with <background-task id exit-code output/>, so do not wait or poll for it; do other work, or end your turn. pty: true runs the command on a terminal of 120 columns by 30 rows, for programs that need one; its output file holds the text as the screen shows it. Only a command started with bg or pty can be written to with write_stdin; any other has an empty input.
+    /// Run a shell command with sh -c in the Workbench. Returns what it wrote and its exit code. cwd is the directory it runs in (default: the session's directory). Every command is a task with an output file. With bg: true the answer comes at once, with the task's id and the path of its output file. A command still running after timeout_sec (default 120), or when a message arrives for you, is not killed: it goes on in the background and the answer has what it wrote so far. When a background task ends you are told with <background-task id exit-code output/>, so do not wait or poll for it; do other work, or end your turn. pty: true runs the command on a terminal of 120 columns by 30 rows, for programs that need one; its output file holds the text as the screen shows it. To write to a program with write_stdin, start it with bg: true, and pty: true if it needs a terminal. With pty alone you can write only once the command has moved to the background; a command with neither has an empty input.
     #[tool]
     pub async fn shell(
         &self,
@@ -165,7 +165,7 @@ impl Workbench {
         answer.map_err(ToolError::msg)
     }
 
-    /// Write to the input of a running task that was started with bg or pty. Give exactly one of data, the text to write, and data_file, the path of a file in the Workbench whose bytes are written, for a secret or a long input. Nothing is added: end a line with \n, or press Enter on a terminal with \r. On a terminal, keys are their characters, such as \u0003 for Ctrl-C and \u001b[A for the up arrow. What the program answers is in the task's output file.
+    /// Write to the input of a running task that was started with bg or pty. Give exactly one of data, the text to write, and data_file, the path of a file in the Workbench whose bytes are written, for a secret or a long input; a relative path starts in the session's directory. Nothing is added: end a line with \n, or press Enter on a terminal with \r. On a terminal, keys are their characters, such as \u0003 for Ctrl-C and \u001b[A for the up arrow. What the program answers is in the task's output file.
     #[tool]
     pub async fn write_stdin(
         &self,
@@ -180,7 +180,7 @@ impl Workbench {
             .map_err(ToolError::msg)
     }
 
-    /// Ask a running task to end, and say whether it did. force: true kills it.
+    /// Ask a task to end, with every process it started, and say whether it did. force: true kills them. It also ends the processes that a command which has already ended left behind.
     #[tool]
     pub async fn task_stop(
         &self,

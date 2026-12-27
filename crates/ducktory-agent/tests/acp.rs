@@ -1008,6 +1008,7 @@ mod docker {
         let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![
             shell(json!({"cmd": "sleep 307 & sleep 308", "bg": true})),
+            shell(json!({"cmd": "sleep 300 &"})),
             shell(json!({"cmd": "sleep 309"})),
         ])
         .await;
@@ -1023,7 +1024,7 @@ mod docker {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         assert_eq!(count(&docker, &id, "sleep 309").await, 0);
-        assert_eq!(count(&docker, &id, "sleep 30").await, 2);
+        assert_eq!(count(&docker, &id, "sleep 30").await, 3);
         client.notifications.clear();
         client
             .call(
@@ -1050,15 +1051,15 @@ mod docker {
                 json!({"state": "idle", "background": []}),
             ]
         );
-        assert_eq!(model.requests.lock().unwrap().len(), 2);
+        assert_eq!(model.requests.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn a_command_outlives_the_turn_timeout_and_a_new_agent_numbers_its_tasks_after_the_old() {
-        let (_docker, id, _gone) = workbench().await;
+        let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![
-            shell(json!({"cmd": "sleep 5"})),
+            shell(json!({"cmd": "sleep 5; echo finished; exit 3"})),
             text_reply("it ended", 1, 1),
         ])
         .await;
@@ -1072,6 +1073,15 @@ mod docker {
         assert_eq!(idle["background"], listed("1"), "{idle}");
         until(&mut client, |m| m["params"]["update"]["state"] == "running").await;
         assert_eq!(until_idle(&mut client).await["stopReason"], "end_turn");
+        assert!(
+            last_message(&model, 1)
+                .to_string()
+                .contains(r#"exit-code=\"3\""#)
+        );
+        assert_eq!(
+            sh(&docker, &id, "cat /tmp/ducktory/tasks/1.log").await,
+            "finished\n"
+        );
         client.child.kill().await.unwrap();
 
         let model = fake_model(vec![
@@ -1087,16 +1097,56 @@ mod docker {
 
     #[tokio::test]
     #[ignore = "needs Docker"]
-    async fn a_command_that_leaves_a_background_process_returns_when_it_exits() {
+    async fn a_prompt_that_waits_for_a_changed_resume_does_not_move_a_command() {
+        let (_docker, id, _gone) = workbench().await;
+        let model = fake_model(vec![
+            Reply::Sse(shell(json!({"cmd": "sleep 5", "bg": true}))),
+            Reply::Sse(shell(json!({"cmd": "sleep 3; echo slept"}))),
+            Reply::After(Duration::from_secs(4), text_reply("first", 1, 1)),
+            Reply::Sse(text_reply("second", 1, 1)),
+        ])
+        .await;
+        let mut client = agent_in(&model, &id);
+        client.open(false).await;
+        client.call("session/prompt", words(&client, "go")).await;
+        requested(&model, 2).await;
+        let resume = json!({
+            "sessionId": client.session,
+            "cwd": "/workspace",
+            "mcpServers": [],
+            "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "Changed."}]}
+        });
+        client.call("session/resume", resume).await;
+        client
+            .call("session/prompt", words(&client, "kumquat"))
+            .await;
+        let result = tool_result(&model, 2);
+        assert!(result.contains("slept"), "{result}");
+        assert!(!result.contains("still running"), "{result}");
+        until_idle(&mut client).await;
+        assert_eq!(client.said(), "firstsecond");
+        let next = model.requests.lock().unwrap()[3].to_string();
+        assert!(next.contains("Changed."), "{next}");
+        assert!(next.contains("kumquat"), "{next}");
+        assert!(next.contains("<background-task id="), "{next}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn a_command_that_leaves_processes_returns_when_it_exits_and_they_can_be_stopped() {
         let (docker, id, _gone) = workbench().await;
         let model = fake_model(vec![
             tool_reply(
                 "shell",
-                &arguments(json!({"cmd": "sleep 303 & echo launched", "timeout_sec": 60})),
+                &arguments(json!({"cmd": "sleep 303 & (trap '' TERM; exec sleep 313) & echo launched", "timeout_sec": 60})),
                 1,
                 1,
             ),
             text_reply("ok", 1, 1),
+            call("task_stop", json!({"task_id": "1"})),
+            call("task_stop", json!({"task_id": "1", "force": true})),
+            call("task_stop", json!({"task_id": "1"})),
+            text_reply("stopped", 1, 1),
         ])
         .await;
         let mut client = agent_in(&model, &id);
@@ -1111,6 +1161,15 @@ mod docker {
         let result = model.requests.lock().unwrap()[1].to_string();
         assert!(result.contains("launched"), "{result}");
         assert_eq!(count(&docker, &id, "sleep 303").await, 1);
+        client.prompt("stop them").await;
+        let asked = tool_result(&model, 3);
+        assert!(
+            asked.contains("exit code 0, but 1 of the processes"),
+            "{asked}"
+        );
+        assert!(tool_result(&model, 4).contains("none of its processes run any more"));
+        assert!(tool_result(&model, 5).contains("had already ended with exit code 0"));
+        assert_eq!(count(&docker, &id, "sleep 3").await, 0);
     }
 
     #[tokio::test]

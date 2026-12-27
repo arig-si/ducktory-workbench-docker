@@ -9,8 +9,8 @@ The agent declares `capabilities.session.systemPrompt` and `capabilities.session
 The agent's own tools act in the Workbench's container, through the Docker API (`DOCKER_HOST` is honored), with `/workspace` as the working directory:
 
 - `shell({cmd, cwd?, timeout_sec?, bg?, pty?})` runs `sh -c` and answers with what the command wrote, stdout and stderr together, and a non-zero exit code. `cwd` defaults to the session's `cwd`.
-- `write_stdin({task_id, data? | data_file?})` writes to the input of a task: `data` as it is, or the bytes of `data_file`, a file in the Workbench.
-- `task_stop({task_id, force?})` sends the task's processes `TERM`, waits up to 5 seconds and says whether the task ended; `force: true` sends `KILL`.
+- `write_stdin({task_id, data? | data_file?})` writes to the input of a task: `data` as it is, or the bytes of `data_file`, a file in the Workbench; a relative path starts in the session's `cwd`.
+- `task_stop({task_id, force?})` sends the task's processes `TERM`, waits up to 5 seconds and says whether the task ended and how many of its processes still run; `force: true` sends `KILL`. It also reaches the processes that an ended task left behind.
 - `task_list({})` lists every task, newest first, with its state, exit code, output file and command.
 - `read(path, offset?, length?)` returns a window of a UTF-8 file (default 128 KiB from byte 0, at most 512 KiB), and says where to continue when the file has more.
 - `write(path, content)` replaces a file and makes missing directories. The content goes through stdin, so its size and characters do not matter; a refused write reports the shell's error.
@@ -21,7 +21,7 @@ Every command is a task, and its output goes to `/tmp/ducktory/tasks/<id>.log` i
 
 When a background task ends, the model reads `<background-task id="3" exit-code="0" output="/tmp/ducktory/tasks/3.log"/>` before its next request. If the agent is idle, it starts working on this by itself.
 
-Nothing ends a command by time. `session/cancel` kills a foreground command and leaves background tasks running; `session/close` kills them all. A task ends when its command does: a process the command left behind with `&` is not followed. When the agent's process ends, its commands keep running in the Workbench. A new process does not know them, and numbers its own tasks after them.
+Nothing ends a command by time. `session/cancel` kills a foreground command and leaves background tasks running; `session/close` kills them all. A task ends when its command does: a process the command left behind with `&` is not followed, but `task_stop` and `session/close` still end it. When the agent's process ends, its commands keep running in the Workbench. A new process does not know them, and numbers its own tasks after them.
 
 A command started with `bg` or `pty` has an input that stays open for `write_stdin`. Any other command has an empty input, so a program that reads it ends instead of waiting.
 
@@ -37,7 +37,7 @@ An answer of `shell` keeps the first and last 60 KiB of the output and says how 
 
 `session/prompt` is answered with a `messageId` once the prompt is in the history. `user_message` and `state_update` `running` follow, and `idle` ends the work with the stop reason `end_turn`, `cancelled`, `max_tokens`, `max_turn_requests`, or `error` with the reason. A prompt that cannot be started, for example because the MCP tools cannot be listed, is answered with an error instead.
 
-A prompt that arrives while the agent works is inserted before the next request to the model, and answered then. A running command moves to the background for it; other tools are not interrupted. If the model has already finished, the same work goes on with that prompt, without an `idle` between. `session/cancel` and `session/close` refuse prompts still waiting. A repeated `idempotencyKey` does not insert a prompt again.
+A prompt that arrives while the agent works is inserted before the next request to the model, and answered then. A running command moves to the background for it, unless the prompt waits for a changed `session/resume` (see below); other tools are not interrupted. If the model has already finished, the same work goes on with that prompt, without an `idle` between. `session/cancel` and `session/close` refuse prompts still waiting. A repeated `idempotencyKey` does not insert a prompt again.
 
 ## Background tasks
 
