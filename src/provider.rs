@@ -520,6 +520,12 @@ impl Provider {
         let prepared = async {
             let id = string_param(params, "workbenchId")?;
             let offer_name = string_param(params, "offer")?;
+            let access_token = string_param(params, "accessToken")?;
+            let matara_url = at_matara(&self.matara_url, "").map_err(RpcError::internal)?;
+            let env = vec![
+                format!("MATARA_URL={matara_url}"),
+                format!("MATARA_TOKEN={access_token}"),
+            ];
             self.sync(false).await?;
             let offer = self
                 .offers
@@ -551,18 +557,20 @@ impl Provider {
                 },
             );
             let provider_id = inner.provider_id.clone().unwrap_or_default();
-            Ok(Some((id, offer.clone(), provider_id, generation)))
+            Ok(Some((id, offer.clone(), env, provider_id, generation)))
         }
         .await;
         match prepared {
             Err(e) => Err(e).into(),
             Ok(None) => Ok(json!({})).into(),
-            Ok(Some((id, offer, provider_id, generation))) => {
+            Ok(Some((id, offer, env, provider_id, generation))) => {
                 let provider = Arc::clone(self);
                 Reply {
                     result: Ok(json!({})),
                     after: Some(Box::pin(async move {
-                        provider.provision(id, offer, provider_id, generation).await
+                        provider
+                            .provision(id, offer, env, provider_id, generation)
+                            .await
                     })),
                     sent: false,
                 }
@@ -570,7 +578,14 @@ impl Provider {
         }
     }
 
-    async fn provision(&self, id: String, offer: Offer, provider_id: String, generation: u64) {
+    async fn provision(
+        &self,
+        id: String,
+        offer: Offer,
+        env: Vec<String>,
+        provider_id: String,
+        generation: u64,
+    ) {
         let mut labels = self.workbenches.labels.clone();
         labels.extend([
             (PROVIDER_LABEL.to_string(), provider_id),
@@ -581,6 +596,7 @@ impl Provider {
             image: offer.image,
             labels,
             network: self.workbenches.network.clone(),
+            env,
         };
         let outcome = self.docker.create(&spec).await;
         let (changed, orphan) = {

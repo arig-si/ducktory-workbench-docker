@@ -6,6 +6,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Added
 
+- Put Matara's address and the Worker's token in every Workbench (#25)
 - Answer ACP version 2 in the Ducktory Harness (#26)
 - `agent/start` may carry `inference`: the Ducktory Harness then uses the model an Extension offers at Matara instead of the configured one. `env_file`, `base_url` and `models` of `harnesses.ducktory` are optional. (#24)
 - `file/write` fetches an `https` URL and writes it as a file in a ready Workbench, whole or not at all. (#23)

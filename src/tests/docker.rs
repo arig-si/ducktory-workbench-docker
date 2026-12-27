@@ -72,6 +72,7 @@ async fn an_image_that_cannot_be_pulled_fails_the_workbench() {
         image: "registry.invalid/nothing:1".into(),
         labels: Default::default(),
         network: None,
+        env: Vec::new(),
     };
     assert!(engine.create(&spec).await.is_err());
 }

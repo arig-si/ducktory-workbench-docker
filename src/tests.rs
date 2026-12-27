@@ -382,7 +382,7 @@ fn closing_codes_decide_the_next_step() {
 }
 
 fn create_params(id: &str, offer: &str) -> serde_json::Value {
-    json!({"workbenchId": id, "offer": offer})
+    json!({"workbenchId": id, "offer": offer, "accessToken": "worker-token"})
 }
 
 async fn changed(conn: &mut server::Conn) -> serde_json::Value {
@@ -491,6 +491,34 @@ async fn create_fails_for_an_unknown_offer_and_for_no_capacity() {
         .call("workbench/create", json!({"offer": "general"}))
         .await;
     assert_eq!(answer["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn a_workbench_has_the_address_of_matara_and_the_workers_token_in_its_environment() {
+    let run = start("environment", "t").await;
+    let mut conn = run.server.accept().await;
+    conn.initialize().await;
+    let answer = conn
+        .call(
+            "workbench/create",
+            json!({"workbenchId": "wb_1", "offer": "general"}),
+        )
+        .await;
+    assert_eq!(answer["error"]["code"], -32602);
+    conn.call("workbench/create", create_params("wb_1", "general"))
+        .await;
+    changed(&mut conn).await;
+    let containers = run.docker.containers.lock().unwrap().clone();
+    let (spec, _) = containers.values().next().unwrap();
+    let host = run.server.url.strip_prefix("ws://").unwrap();
+    let host = host.split('/').next().unwrap();
+    assert_eq!(
+        spec.env,
+        [
+            format!("MATARA_URL=http://{host}"),
+            "MATARA_TOKEN=worker-token".to_string()
+        ]
+    );
 }
 
 #[tokio::test]
