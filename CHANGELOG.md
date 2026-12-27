@@ -35,6 +35,10 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 - The Ducktory agent reports a Turn while it runs: the model's text as `agent_message_chunk`s and every tool call as `tool_call` and `tool_call_update`. It has a `todo_write` tool, shown to the client as a `plan`. `session/cancel` now cancels cooperatively: a running command is killed and the Turn ends as `cancelled`, and the history keeps what was done. (#15)
 - Both sides confirm receipt with `messages/ack`. The provider sends one within `ack_interval_milliseconds` (default 1000) of receiving `agent/message`s, at most one per interval, and stops keeping the `client/message`s an incoming `messages/ack` confirms, so `kept_messages` and `kept_mebibytes` bound what is unconfirmed. (#17)
 
+### Changed
+
+- Take a session's directory from the request in the Ducktory Harness (#31)
+
 ### Fixed
 
 - Keep what a failed Turn did in the Ducktory agent's history (#27)

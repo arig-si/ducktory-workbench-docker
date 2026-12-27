@@ -105,6 +105,7 @@ pub enum Signal {
     Kill,
 }
 
+const NOT_STARTED: std::ops::RangeInclusive<i64> = 126..=127;
 const SIGNAL_SCRIPT: &str = "signal=$1; shift; tags=$(printf 'DUCKTORY_EXEC=%s\\n' \"$@\"); found=0; for p in /proc/[0-9]*; do pid=${p#/proc/}; [ \"$pid\" = \"$$\" ] && continue; if tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qxF \"$tags\"; then kill -\"$signal\" \"$pid\" 2>/dev/null && found=$((found + 1)); fi; done; echo \"$found\"";
 
 async fn signal_tagged(
@@ -295,6 +296,9 @@ impl Container {
         }
         match attached.exit_code().await {
             Some(0) => Ok(bytes),
+            Some(code) if NOT_STARTED.contains(&code) => {
+                Err(String::from_utf8_lossy(&bytes).trim_end().to_string())
+            }
             _ => Err(String::from_utf8_lossy(&error).trim_end().to_string()),
         }
     }

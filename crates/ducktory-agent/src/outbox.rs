@@ -101,6 +101,23 @@ fn append(log: &Path, entry: &Entry) -> std::io::Result<()> {
         .write_all(line.as_bytes())
 }
 
+fn cwd_file(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(FOLDER).join(format!("{id}.cwd"))
+}
+
+pub fn save_cwd(data_dir: &Path, id: &str, cwd: &str) {
+    let saved = std::fs::create_dir_all(data_dir.join(FOLDER))
+        .and_then(|()| std::fs::write(cwd_file(data_dir, id), cwd));
+    if let Err(e) = saved {
+        eprintln!("The session's directory cannot be saved: {e}");
+    }
+}
+
+pub fn saved_cwd(data_dir: &Path, id: &str) -> Option<PathBuf> {
+    let cwd = std::fs::read_to_string(cwd_file(data_dir, id)).ok()?;
+    Some(cwd.into()).filter(|cwd: &PathBuf| cwd.is_absolute())
+}
+
 fn unfinished(entries: &[Entry], running: &[ToolCallId]) -> Vec<ToolCallId> {
     let mut open: Vec<ToolCallId> = Vec::new();
     for entry in entries {

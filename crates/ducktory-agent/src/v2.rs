@@ -28,14 +28,12 @@ use std::{
 use tokio::sync::{Mutex, watch};
 
 use crate::{
-    outbox::Outbox,
+    outbox::{self, Outbox},
     session,
     settings::Settings,
     tasks::{Change, Tasks},
     turn::{self, Ended, Limit, MODEL_OPTION, Meter, Phase, Session, Shared, Steer},
 };
-
-const CWD: &str = "/workspace";
 
 struct Waiting {
     content: Vec<ContentBlock>,
@@ -88,7 +86,7 @@ fn setup(
     servers: Vec<McpServer>,
     system_prompt: Option<SystemPrompt>,
 ) -> Result<Setup, Error> {
-    if cwd != Path::new(CWD) {
+    if !cwd.is_absolute() {
         return Err(Error::invalid_params());
     }
     let mut names = Vec::new();
@@ -274,7 +272,9 @@ impl Harness {
     }
 
     fn open(&self, state: &mut State, cx: ConnectionTo<Client>, id: String, setup: Setup) {
-        let outbox = Outbox::new(cx.clone(), &self.shared.settings.data_dir, &id);
+        let data_dir = &self.shared.settings.data_dir;
+        outbox::save_cwd(data_dir, &id, &setup.cwd);
+        let outbox = Outbox::new(cx.clone(), data_dir, &id);
         self.open_tasks(setup.cwd, cx, outbox.clone());
         state.outbox = Some(outbox);
         let session = &mut state.session;
@@ -337,6 +337,8 @@ impl Harness {
         } else if id != state.session.id {
             return responder.respond_with_error(Error::invalid_params());
         } else {
+            outbox::save_cwd(&self.shared.settings.data_dir, &id, &setup.cwd);
+            self.tasks().set_cwd(setup.cwd);
             let system_prompt = setup
                 .system_prompt
                 .or_else(|| state.session.system_prompt.clone());
@@ -366,16 +368,16 @@ impl Harness {
             return responder.respond_with_error(Error::invalid_params());
         }
         let state = self.state.lock().await;
-        let mut ids = session::saved(&self.shared.settings.data_dir.join(session::FOLDER));
+        let data_dir = &self.shared.settings.data_dir;
+        let mut ids = session::saved(&data_dir.join(session::FOLDER));
         if state.session.phase == Phase::Open {
             ids.insert(state.session.id.clone());
         }
-        if r.cwd.is_some_and(|cwd| *cwd.0 != *Path::new(CWD)) {
-            ids.clear();
-        }
         let sessions = ids
             .into_iter()
-            .map(|id| SessionInfo::new(SessionId::new(id), CWD))
+            .filter_map(|id| Some((outbox::saved_cwd(data_dir, &id)?, id)))
+            .filter(|(cwd, _)| r.cwd.as_ref().is_none_or(|wanted| wanted.0 == *cwd))
+            .map(|(cwd, id)| SessionInfo::new(SessionId::new(id), cwd))
             .collect();
         responder.respond(ListSessionsResponse::new(sessions))
     }
