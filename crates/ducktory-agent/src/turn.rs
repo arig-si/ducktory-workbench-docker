@@ -1,4 +1,4 @@
-use agent_client_protocol::{Error, v1::schema::Usage};
+use agent_client_protocol::Error;
 use futures_util::StreamExt;
 use serde_json::{Map, Value};
 use std::{sync::Arc, sync::Mutex, time::Duration};
@@ -33,10 +33,8 @@ pub struct Shared {
 
 #[derive(PartialEq)]
 pub enum Phase {
-    Starting,
     Ready,
     Open,
-    Busy,
 }
 
 pub struct Meter {
@@ -67,7 +65,7 @@ pub struct Session {
 impl Session {
     pub fn new(settings: &Settings) -> Session {
         Session {
-            phase: Phase::Starting,
+            phase: Phase::Ready,
             id: String::new(),
             resumed: false,
             model: settings.models[0].id.clone(),
@@ -234,7 +232,7 @@ async fn save(agent: &strands::Agent) {
 }
 
 pub enum Ended {
-    Answered(Option<Usage>),
+    Answered,
     Cancelled,
 }
 
@@ -355,7 +353,6 @@ async fn invoke<W: Wire>(
                 .build(),
         )
         .build();
-    let before = agent.metrics().accumulated_usage;
     let hook_meter = meter.clone();
     let hook_wire = wire.clone();
     let hook = agent.add_hook(
@@ -374,9 +371,7 @@ async fn invoke<W: Wire>(
                 .agent()
                 .app_state()
                 .set(session::COST_KEY, meter.dollars)?;
-            let used = usage.input_tokens
-                + usage.cached_read_tokens.unwrap_or(0)
-                + usage.cached_write_tokens.unwrap_or(0);
+            let used = usage.input_tokens + usage.cached_read_tokens + usage.cached_write_tokens;
             hook_wire
                 .report(Report::Spent {
                     used,
@@ -482,8 +477,5 @@ async fn invoke<W: Wire>(
             error,
         });
     }
-    let usage = answer
-        .metrics()
-        .and_then(|metrics| cost::turn_usage(before, metrics.accumulated_usage));
-    Ok(Ended::Answered(usage))
+    Ok(Ended::Answered)
 }

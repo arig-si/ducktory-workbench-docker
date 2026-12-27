@@ -1,7 +1,14 @@
-use agent_client_protocol::v1::schema::Usage;
 use strands::models::streaming::Usage as ModelUsage;
 
 use crate::settings::Model;
+
+#[derive(Debug, PartialEq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub cached_write_tokens: u64,
+}
 
 pub fn turn_usage(before: ModelUsage, now: ModelUsage) -> Option<Usage> {
     let total = now.total_tokens.saturating_sub(before.total_tokens);
@@ -21,27 +28,23 @@ pub fn turn_usage(before: ModelUsage, now: ModelUsage) -> Option<Usage> {
         .saturating_sub(before.input_tokens)
         .saturating_sub(read)
         .saturating_sub(written);
-    Some(
-        Usage::new(
-            total,
-            input,
-            now.output_tokens.saturating_sub(before.output_tokens),
-        )
-        .cached_read_tokens(read)
-        .cached_write_tokens(written),
-    )
+    Some(Usage {
+        input_tokens: input,
+        output_tokens: now.output_tokens.saturating_sub(before.output_tokens),
+        cached_read_tokens: read,
+        cached_write_tokens: written,
+    })
 }
 
 pub fn price(model: &Model, usage: &Usage) -> Option<f64> {
     let (input, output) = (model.input?, model.output?);
     let read = model.cached_read.unwrap_or(input);
     let written = model.cached_write.unwrap_or(input);
-    let tokens = |value: Option<u64>| value.unwrap_or(0) as f64;
     Some(
         (usage.input_tokens as f64 * input
             + usage.output_tokens as f64 * output
-            + tokens(usage.cached_read_tokens) * read
-            + tokens(usage.cached_write_tokens) * written)
+            + usage.cached_read_tokens as f64 * read
+            + usage.cached_write_tokens as f64 * written)
             / 1_000_000.0,
     )
 }
@@ -59,11 +62,12 @@ mod tests {
         assert_eq!(turn_usage(before, before), None);
         assert_eq!(
             turn_usage(before, now),
-            Some(
-                Usage::new(16, 9, 4)
-                    .cached_read_tokens(2)
-                    .cached_write_tokens(1)
-            )
+            Some(Usage {
+                input_tokens: 9,
+                output_tokens: 4,
+                cached_read_tokens: 2,
+                cached_write_tokens: 1,
+            })
         );
     }
 
@@ -80,9 +84,12 @@ mod tests {
 
     #[test]
     fn a_price_is_dollars_per_million_tokens_and_cache_prices_default_to_input() {
-        let usage = Usage::new(0, 1_000_000, 500_000)
-            .cached_read_tokens(2_000_000)
-            .cached_write_tokens(1_000_000);
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 500_000,
+            cached_read_tokens: 2_000_000,
+            cached_write_tokens: 1_000_000,
+        };
         let cost = price(&model(Some(2.0), Some(8.0), Some(0.5)), &usage).unwrap();
         assert!((cost - (2.0 + 4.0 + 1.0 + 2.0)).abs() < 1e-9);
         assert_eq!(price(&model(None, Some(1.0), None), &usage), None);

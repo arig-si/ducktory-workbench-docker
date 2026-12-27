@@ -99,7 +99,7 @@ ANTHROPIC_API_KEY=sk-ant-...
 CLAUDE_CODE_OAUTH_TOKEN=...
 ```
 
-Keep the file readable only by the user that runs the provider. A test that needs Docker builds the image and checks, without credentials, that the adapter answers an ACP `initialize` through the provider and declares `agentCapabilities.mcpCapabilities.acp`.
+Keep the file readable only by the user that runs the provider. A test that needs Docker builds the image and checks, without credentials, that the adapter answers an ACP version 2 `initialize` through the provider and declares `capabilities.session.mcp.acp`.
 
 ## Run it
 

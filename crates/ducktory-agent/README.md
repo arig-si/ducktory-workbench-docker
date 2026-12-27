@@ -1,8 +1,8 @@
 # ducktory-agent
 
-The agent of the Ducktory Harness. The Workbench Provider runs it beside the provider, not in the container, and talks to it in ACP lines on stdin and stdout.
+The agent of the Ducktory Harness. The Workbench Provider runs it beside the provider, not in the container, and talks to it in ACP version 2 lines on stdin and stdout. An `initialize` with `protocolVersion` 1 is refused with `-32022` (Unsupported protocol version).
 
-What follows is ACP version 1; [version 2](#acp-version-2) differs as described there. The agent declares `agentCapabilities.mcpCapabilities.acp` and accepts only `acp` MCP servers in `session/new`, with the working directory `/workspace`. It discovers each server's tools with `tools/list` and forwards `tools/call` as `mcp/message`.
+The agent declares `capabilities.session.systemPrompt` and `capabilities.session.mcp.acp`, and accepts only `acp` MCP servers, with the working directory `/workspace`. It discovers each server's tools with `tools/list` and forwards `tools/call` as `mcp/message`.
 
 ## Tools
 
@@ -16,15 +16,23 @@ Each command is tagged with an environment variable, and killing finds the proce
 
 Output keeps its first and last 64 KiB per stream and says how much was cut; a long result is cut again for the model, see below. The tools of MCP servers come on top of these; one that has the name of an own tool, or an unusable name, fails the prompt with the reason (the session stays usable), and every page of `tools/list` is read.
 
+## Prompts
+
+`session/prompt` is answered with a `messageId` once the prompt is in the history. `user_message` and `state_update` `running` follow, and `idle` ends the work with the stop reason `end_turn`, `cancelled`, `max_tokens`, `max_turn_requests`, or `error` with the reason. A prompt that cannot be started, for example because the MCP tools cannot be listed, is answered with an error instead.
+
+A prompt that arrives while the agent works is inserted before the next request to the model, and answered then; a running tool is not interrupted for it. If the model has already finished, the same work goes on with that prompt, without an `idle` between. `session/cancel` and `session/close` refuse prompts still waiting. A repeated `idempotencyKey` does not insert a prompt again.
+
 ## Progress and the todo list
 
-While a Turn runs the agent sends standard `session/update`s: `agent_message_chunk` for the model's text as it streams, `tool_call` (`in_progress`, with the input) when a tool starts and `tool_call_update` (`completed` or `failed`, with the output, cut at 8 KiB) when it ends. Tools of MCP servers are reported the same way.
+While a Turn runs the agent sends standard `session/update`s: `agent_message_chunk` for the model's text as it streams, and a `tool_call_update` when a tool starts (`in_progress`, with the input) and when it ends (`completed` or `failed`, with the output, cut at 8 KiB). Tools of MCP servers are reported the same way.
 
-The agent has Strands' `todo_write` tool, with its reminders, so the model keeps a task list on long work. Each `todo_write` also goes out as an ACP `plan` update. The list is saved with the session.
+The agent has Strands' `todo_write` tool, with its reminders, so the model keeps a task list on long work. Each `todo_write` also goes out as an ACP `plan_update`. The list is saved with the session.
 
 ## Sessions
 
-`session/new` answers with a session id the agent made up. After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in the `sessions` folder of `DUCKTORY_DATA_DIR`. A new process answers `initialize` with `sessionCapabilities.resume` and `session/resume` loads that session: the history and the running cost go on where they stopped, nothing is replayed, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
+`session/new` answers with a session id the agent made up. A process holds one session at a time, and also answers `session/list` and `session/close`. After every message the agent saves the session (the history, the system prompt and the cost so far) with Strands' `SessionManager`, in the `sessions` folder of `DUCKTORY_DATA_DIR`. In a new process `session/resume` loads that session: the history and the running cost go on where they stopped, and the MCP servers and system prompt of the request apply. A session id that was never saved is refused. A tool call that had no result when the process died gets an error result saying so.
+
+`session/resume` with `replayFrom` `{"type": "start"}` replays the session from the `history` folder of `DUCKTORY_DATA_DIR`; without it nothing is replayed. A `session/resume` of the open session that changes its MCP servers or system prompt applies from the next work, and waiting prompts wait for it.
 
 ## Long conversations and retries
 
@@ -34,24 +42,13 @@ Strands' automatic context management keeps the history within the model's conte
 
 `session/new` offers one `select` option, category `model`, with the configured models; the first is the default. `session/set_config_option` changes it until the first prompt. A value that is not offered is refused.
 
-`session/cancel` asks Strands to cancel the running Turn. A running `shell` command or MCP call ends at once (the command is killed), and the Turn answers with the stop reason `cancelled`. The history keeps the prompt, what was done and a "Cancelled by user" message, so the model knows on the next prompt. If the Turn has not ended 15 seconds after the cancel, the agent stops waiting for it. An error from the model, the call limit or the timeout is the ACP error's message (without the API key) and is written to stderr.
+`session/cancel` asks Strands to cancel the running Turn. A running `shell` command or MCP call ends at once (the command is killed), and the work ends with the stop reason `cancelled`. The history keeps the prompt, what was done and a "Cancelled by user" message, so the model knows on the next prompt. If the Turn has not ended 15 seconds after the cancel, the agent stops waiting for it. An error from the model or the timeout is the message of the `error` stop reason (without the API key) and is written to stderr.
 
-After each model call the agent sends `session/update` `usage_update` with `used` (the input tokens of that call), `size` 0 (the context window is not known) and `cost.amount`, the session's running cost in USD, from the model's prices. A model without `input` and `output` prices reports no cost. The turn's token usage is also in the prompt response.
+After each model call the agent sends `session/update` `usage_update` with `used` (the input tokens of that call), `size` 0 (the context window is not known) and `cost.amount`, the session's running cost in USD, from the model's prices. A model without `input` and `output` prices reports no cost. Token usage is not sent otherwise.
 
-A Turn ends with an error after `DUCKTORY_MAX_MODEL_CALLS` model calls or `DUCKTORY_TURN_TIMEOUT_SECONDS` seconds.
+A Turn ends after `DUCKTORY_MAX_MODEL_CALLS` model calls (`max_turn_requests`) or `DUCKTORY_TURN_TIMEOUT_SECONDS` seconds (`error`).
 
 What a failed Turn did stays in the history, followed by the error, so the model knows on the next prompt. The one exception is a request the model refuses (HTTP 400, 413 or 422, or a context that stays too long): keeping it could fail every later prompt the same way, so the history is cut back to before the Turn.
-
-## ACP version 2
-
-A client that sends `initialize` with `protocolVersion` 2 gets version 2 on that connection. The tools, sessions, model option and cost are as above, in version 2's shapes:
-
-- The agent declares `capabilities.session.systemPrompt` and `capabilities.session.mcp.acp`, and also answers `session/list` and `session/close`. A process holds one session at a time.
-- `session/prompt` is answered with a `messageId` once the prompt is in the history. `user_message` and `state_update` `running` follow, and `idle` ends the work with the stop reason `end_turn`, `cancelled`, `max_tokens`, `max_turn_requests`, or `error` with the reason. A prompt that cannot be started, for example because the MCP tools cannot be listed, is answered with an error instead.
-- A prompt that arrives while the agent works is inserted before the next request to the model, and answered then; a running tool is not interrupted for it. If the model has already finished, the same work goes on with that prompt, without an `idle` between. `session/cancel` and `session/close` refuse prompts still waiting. A repeated `idempotencyKey` does not insert a prompt again.
-- A `session/resume` of the open session that changes its MCP servers or system prompt applies from the next work, and waiting prompts wait for it.
-- Tool calls are `tool_call_update`s and the todo list is a `plan_update`. Token usage is not sent.
-- `session/resume` with `replayFrom` `{"type": "start"}` replays the session from the `history` folder of `DUCKTORY_DATA_DIR`. It holds what was said on version 2 only: turns made on version 1 are not replayed, though the model still has them.
 
 ## Environment
 
@@ -62,7 +59,7 @@ A client that sends `initialize` with `protocolVersion` 2 gets version 2 on that
 | `DUCKTORY_BASE_URL` | The OpenAI-compatible API, version included. |
 | `DUCKTORY_API` | `responses` (default) or `chat`. |
 | `DUCKTORY_MODELS` | JSON: `[{"id": "...", "input": 1.0, "output": 2.0, "cached_read": 0.1, "cached_write": 1.25, "context_window": 128000}]`, prices in USD per million tokens, all optional, and the context size in tokens. |
-| `DUCKTORY_DATA_DIR` | The agent's data folder, one per Workbench. It keeps its sessions in `sessions` below it, and what version 2 replays in `history`. |
+| `DUCKTORY_DATA_DIR` | The agent's data folder, one per Workbench. It keeps its sessions in `sessions` below it, and what `session/resume` replays in `history`. |
 | `DUCKTORY_MAX_MODEL_CALLS` | Model calls allowed in one Turn. |
 | `DUCKTORY_TURN_TIMEOUT_SECONDS` | Seconds allowed for one Turn. |
 

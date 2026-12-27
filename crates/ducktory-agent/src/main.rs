@@ -12,7 +12,6 @@ mod session;
 mod settings;
 mod tools;
 mod turn;
-mod v1;
 mod v2;
 
 use settings::Settings;
@@ -30,7 +29,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     Agent
         .protocol_router()
-        .with_v1(v1::agent(shared.clone()))
         .with_v2(v2::agent(shared))
         .connect_to(Stdio::new())
         .await?;

@@ -134,28 +134,47 @@ impl Acp {
         self.answer(id).await
     }
 
+    async fn next_message(&mut self) -> Value {
+        let frame =
+            tokio::time::timeout(Duration::from_secs(60), self.conn.recv_json_without_acks())
+                .await
+                .expect("the agent answers through the provider");
+        assert_eq!(frame["method"], "client/message", "{frame}");
+        self.received = frame["params"]["seq"].as_u64().unwrap();
+        serde_json::from_str(frame["params"]["message"].as_str().unwrap()).unwrap()
+    }
+
     async fn answer(&mut self, id: u64) -> Value {
         loop {
-            let frame =
-                tokio::time::timeout(Duration::from_secs(60), self.conn.recv_json_without_acks())
-                    .await
-                    .expect("the agent answers through the provider");
-            assert_eq!(frame["method"], "client/message", "{frame}");
-            self.received = frame["params"]["seq"].as_u64().unwrap();
-            let message: Value =
-                serde_json::from_str(frame["params"]["message"].as_str().unwrap()).unwrap();
+            let message = self.next_message().await;
             if message["id"] == json!(id) {
                 return message;
             }
         }
     }
 
+    async fn insert(&mut self, text: &str) {
+        let answer = self
+            .call(
+                "session/prompt",
+                json!({"sessionId": self.session, "prompt": [{"type": "text", "text": text}]}),
+            )
+            .await;
+        assert!(answer["result"]["messageId"].is_string(), "{answer}");
+    }
+
+    async fn until_idle(&mut self) -> Value {
+        loop {
+            let message = self.next_message().await;
+            if message["params"]["update"]["state"] == "idle" {
+                return message["params"]["update"].clone();
+            }
+        }
+    }
+
     async fn prompt(&mut self, text: &str) -> Value {
-        self.call(
-            "session/prompt",
-            json!({"sessionId": self.session, "prompt": [{"type": "text", "text": text}]}),
-        )
-        .await
+        self.insert(text).await;
+        self.until_idle().await
     }
 }
 
@@ -263,12 +282,12 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     let init = acp
         .call(
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+            json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": {}}),
         )
         .await;
-    assert_eq!(
-        init["result"]["agentCapabilities"]["mcpCapabilities"]["acp"],
-        true
+    assert!(
+        init["result"]["capabilities"]["session"]["mcp"]["acp"].is_object(),
+        "{init}"
     );
     let new = acp
         .call(
@@ -280,7 +299,7 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
     acp.session = new["result"]["sessionId"].as_str().unwrap().to_string();
 
     let first = acp.prompt("first").await;
-    assert_eq!(first["result"]["stopReason"], "end_turn", "{first}");
+    assert_eq!(first["stopReason"], "end_turn", "{first}");
     let after_timeout = requests.lock().unwrap()[1].to_string();
     assert!(
         after_timeout.contains("started") && after_timeout.contains("killed"),
@@ -293,23 +312,17 @@ async fn the_real_agent_started_by_the_provider_survives_a_timeout_a_cancel_and_
         "0"
     );
 
-    acp.next += 1;
-    let id = acp.next;
-    acp.send(json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": acp.session, "prompt": [{"type": "text", "text": "second"}]}}))
-        .await;
+    acp.insert("second").await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     acp.send(
         json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": acp.session}}),
     )
     .await;
-    let cancelled = acp.answer(id).await;
-    assert_eq!(
-        cancelled["result"]["stopReason"], "cancelled",
-        "{cancelled}"
-    );
+    let cancelled = acp.until_idle().await;
+    assert_eq!(cancelled["stopReason"], "cancelled", "{cancelled}");
 
     let third = acp.prompt("third").await;
-    assert_eq!(third["result"]["stopReason"], "end_turn", "{third}");
+    assert_eq!(third["stopReason"], "end_turn", "{third}");
     let last = requests.lock().unwrap()[3].to_string();
     assert!(last.contains("the command was killed"), "{last}");
     assert!(last.contains("Cancelled by user"), "{last}");

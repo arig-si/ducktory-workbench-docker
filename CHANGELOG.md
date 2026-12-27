@@ -4,6 +4,10 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ## [Unreleased]
 
+### Removed
+
+- Drop ACP version 1 from the Ducktory Harness (#28)
+
 ### Added
 
 - Put Matara's address and the Worker's token in every Workbench (#25)
