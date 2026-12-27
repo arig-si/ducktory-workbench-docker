@@ -669,6 +669,54 @@ async fn the_call_limit_is_named_in_the_error() {
 }
 
 #[tokio::test]
+async fn what_a_failed_turn_did_is_remembered_with_the_reason() {
+    let dir = fresh_dir();
+    let tool = tool_reply("echo", "{\"text\":\"x\"}", 1, 1);
+    let first = fake_model(vec![
+        Reply::Sse(tool),
+        Reply::Status(401, json!({"error": {"message": "gone"}}).to_string()),
+    ])
+    .await;
+    let mut before = Client::start(settings_in(&first, &dir));
+    before.open(true).await;
+    let failed = before.prompt("remember this").await;
+    assert!(failed["error"].is_object(), "{failed}");
+    let id = before.session.clone();
+    before.child.kill().await.unwrap();
+
+    let second = fake_model(vec![text_reply("I did.", 1, 1)]).await;
+    let mut after = Client::start(settings_in(&second, &dir));
+    after.resume(&id, false).await;
+    after.prompt("what did you do?").await;
+    let request = second.requests.lock().unwrap()[0].to_string();
+    assert!(request.contains("remember this"), "{request}");
+    assert!(request.contains("\"role\":\"tool\""), "{request}");
+    assert!(
+        request.contains("The model call failed: 401 gone"),
+        "{request}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_whose_request_the_model_refuses_is_left_out_of_the_history() {
+    let model = fake_model(vec![
+        Reply::Sse(tool_reply("echo", "{\"text\":\"x\"}", 1, 1)),
+        Reply::Status(400, json!({"error": {"message": "bad"}}).to_string()),
+        Reply::Sse(text_reply("fine", 1, 1)),
+    ])
+    .await;
+    let mut client = Client::start(settings(&model));
+    client.open(true).await;
+    let failed = client.prompt("forget this").await;
+    assert!(failed["error"].is_object(), "{failed}");
+    let answer = client.prompt("go on").await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let request = model.requests.lock().unwrap()[2].to_string();
+    assert!(!request.contains("forget this"), "{request}");
+    assert!(request.contains("go on"), "{request}");
+}
+
+#[tokio::test]
 async fn an_empty_final_answer_after_work_is_not_an_error() {
     let model = fake_model(vec![
         tool_reply("echo", "{\"text\":\"x\"}", 1, 1),
