@@ -18,7 +18,7 @@ const FILL: &str = r#"mkdir -p "$(dirname "$1")" && cat > "$2""#;
 const KEEP: &str = r#"if [ "$(wc -c < "$2")" -ne "$3" ]; then echo "the file did not arrive whole" >&2; exit 1; fi; mv -fT "$2" "$1""#;
 const DISCARD: &str = r#"rm -f "$1""#;
 const SIZE: &str =
-    r#"if [ ! -f "$1" ]; then echo "$1 is not a file" >&2; exit 1; fi; wc -c < "$1""#;
+    r#"if [ ! -f "$1" ]; then echo "$2 is not a file" >&2; exit 1; fi; wc -c < "$1""#;
 const FINISH_WITHIN: Duration = Duration::from_secs(60);
 static NEXT_PART: AtomicU64 = AtomicU64::new(1);
 
@@ -136,7 +136,7 @@ pub async fn read(docker: &bollard::Docker, spec: &FileSpec) -> Result<(u64, Bod
         docker,
         &spec.container_id,
         SIZE,
-        &[&path],
+        &[&path, &spec.path],
         spec.within,
         None,
     )
