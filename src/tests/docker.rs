@@ -573,6 +573,25 @@ async fn a_file_arrives_whole_or_not_at_all() {
         whole["result"]
     );
 
+    let to = files.file_url("/back.png");
+    let read =
+        |path: &str| json!({"workbenchId": "wb_1", "path": path, "to": to, "timeoutMs": 20_000});
+    let (answer, (_, sent)) = tokio::join!(
+        conn.call("file/read", read("images/cat.png")),
+        files.receive(http_answer("200 OK", 0, b""))
+    );
+    assert_eq!(answer["result"], json!({"bytes": 3_000_000}), "{answer}");
+    assert!(sent == body, "the file did not come back as it was written");
+    for (path, reason) in [
+        ("images", "is not a file"),
+        ("/etc/shadow", "Permission denied"),
+    ] {
+        let refused = conn.call("file/read", read(path)).await;
+        assert_eq!(refused["error"]["code"], -32008, "{refused}");
+        let data = refused["error"]["data"].as_str().unwrap();
+        assert!(data.contains(reason), "{data}");
+    }
+
     for (path, reason) in [
         ("/etc/cat.png", "Permission denied"),
         ("/workspace/images", "directory"),

@@ -34,6 +34,7 @@ pub struct FakeDocker {
     pub runs: Mutex<Vec<RunSpec>>,
     pub ran: Mutex<Option<Ran>>,
     pub files: Mutex<Vec<(String, Vec<u8>)>>,
+    pub readable: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl FakeDocker {
@@ -225,5 +226,17 @@ impl Docker for FakeDocker {
         }
         self.files.lock().unwrap().push((spec.path.clone(), bytes));
         Ok(())
+    }
+
+    async fn read_file(&self, spec: &FileSpec) -> Result<(u64, Body), String> {
+        let bytes = self
+            .readable
+            .lock()
+            .unwrap()
+            .get(&spec.path)
+            .cloned()
+            .ok_or(format!("{} is not a file", spec.path))?;
+        let size = bytes.len() as u64;
+        Ok((size, futures_util::stream::iter([Ok(bytes)]).boxed()))
     }
 }

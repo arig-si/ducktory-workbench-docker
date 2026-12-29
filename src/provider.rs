@@ -257,10 +257,10 @@ fn timeout_param(params: &Value) -> Result<Duration, RpcError> {
         .ok_or(RpcError::new(INVALID_PARAMS))
 }
 
-fn https_param(params: &Value, name: &str) -> Result<reqwest::Url, RpcError> {
+fn url_param(params: &Value, name: &str) -> Result<reqwest::Url, RpcError> {
     reqwest::Url::parse(&string_param(params, name)?)
         .ok()
-        .filter(|url| url.scheme() == "https")
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or(RpcError::new(INVALID_PARAMS))
 }
 
@@ -502,6 +502,7 @@ impl Provider {
             "workbench/destroy" => self.destroy(params).await.into(),
             "workbench/exec" => self.run_command(&request.id, params).await.into(),
             "file/write" => self.write_file(params).await.into(),
+            "file/read" => self.read_file(params).await.into(),
             "agent/start" => self.start_agent(params).await.into(),
             "agent/stop" => self.stop_agent(params).await.into(),
             "agent/attach" => self.attach(request, out).await,
@@ -703,7 +704,7 @@ impl Provider {
     async fn write_file(&self, params: &Value) -> Result<Value, RpcError> {
         let id = string_param(params, "workbenchId")?;
         let path = string_param(params, "path")?;
-        let from = https_param(params, "from")?;
+        let from = url_param(params, "from")?;
         let deadline = Instant::now() + timeout_param(params)?;
         self.sync(false).await?;
         let container_id = self.ready_container(&id)?;
@@ -739,6 +740,51 @@ impl Provider {
             within: deadline.saturating_duration_since(Instant::now()),
         };
         self.docker.write_file(&spec, body).await
+    }
+
+    async fn read_file(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = string_param(params, "workbenchId")?;
+        let path = string_param(params, "path")?;
+        let to = url_param(params, "to")?;
+        let deadline = Instant::now() + timeout_param(params)?;
+        self.sync(false).await?;
+        let container_id = self.ready_container(&id)?;
+        let sent = self.send_from(container_id, path, to, deadline).await;
+        if !self.inner.lock().unwrap().workbenches.contains_key(&id) {
+            return Err(RpcError::new(UNKNOWN_WORKBENCH));
+        }
+        let bytes = sent.map_err(|reason| RpcError::new(TRANSFER_FAILED).with_data(reason))?;
+        Ok(json!({"bytes": bytes}))
+    }
+
+    async fn send_from(
+        &self,
+        container_id: String,
+        path: String,
+        to: reqwest::Url,
+        deadline: Instant,
+    ) -> Result<u64, String> {
+        let spec = FileSpec {
+            container_id,
+            path,
+            within: deadline.saturating_duration_since(Instant::now()),
+        };
+        let (bytes, body) = timeout_at(deadline, self.docker.read_file(&spec))
+            .await
+            .map_err(|_| file::timed_out())??;
+        let request = self
+            .http
+            .put(to)
+            .header(reqwest::header::CONTENT_LENGTH, bytes)
+            .body(reqwest::Body::wrap_stream(body));
+        let response = timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| file::timed_out())?
+            .map_err(without_url)?;
+        if !response.status().is_success() {
+            return Err(format!("the address answered {}", response.status()));
+        }
+        Ok(bytes)
     }
 
     async fn start_agent(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {

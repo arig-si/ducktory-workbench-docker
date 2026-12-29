@@ -85,6 +85,30 @@ impl Server {
         String::from_utf8(request).unwrap()
     }
 
+    pub async fn receive(&self, answer: Vec<u8>) -> (String, Vec<u8>) {
+        let tcp = self.accept_tcp().await;
+        let mut tls = self.tls.as_ref().unwrap().accept(tcp).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tls.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                line.to_lowercase()
+                    .strip_prefix("content-length: ")?
+                    .parse()
+                    .ok()
+            })
+            .expect("the request names no content-length");
+        let mut body = vec![0; length];
+        tls.read_exact(&mut body).await.unwrap();
+        tls.write_all(&answer).await.unwrap();
+        let _ = tls.shutdown().await;
+        (head, body)
+    }
+
     pub async fn accept_tcp(&self) -> TcpStream {
         timeout(WAIT, self.listener.accept())
             .await

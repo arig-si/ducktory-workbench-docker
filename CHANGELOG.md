@@ -10,6 +10,7 @@ All notable changes to ducktory-workbench-docker are listed here. The format fol
 
 ### Added
 
+- Answer file/read by sending a Workbench file to an address (#32)
 - Put Matara's address and the Worker's token in every Workbench (#25)
 - Answer ACP version 2 in the Ducktory Harness (#26)
 - Run commands in the background, on a terminal and with input in the Ducktory Harness (#30)

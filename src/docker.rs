@@ -96,6 +96,7 @@ pub trait Docker: Send + Sync {
     async fn exec(&self, spec: &ExecSpec) -> Result<Process, String>;
     async fn run(&self, spec: &RunSpec) -> Result<Ran, String>;
     async fn write_file(&self, spec: &FileSpec, body: Body) -> Result<(), String>;
+    async fn read_file(&self, spec: &FileSpec) -> Result<(u64, Body), String>;
 }
 
 const MAX_FRAME: usize = 16 << 20;
@@ -295,5 +296,9 @@ impl Docker for Engine {
 
     async fn write_file(&self, spec: &FileSpec, body: Body) -> Result<(), String> {
         file::write(&self.docker, spec, body).await
+    }
+
+    async fn read_file(&self, spec: &FileSpec) -> Result<(u64, Body), String> {
+        file::read(&self.docker, spec).await
     }
 }
