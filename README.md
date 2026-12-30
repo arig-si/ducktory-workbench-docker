@@ -87,7 +87,7 @@ The agent, [`crates/ducktory-agent`](crates/ducktory-agent), gets these as `DUCK
 
 ## A Workbench image for Claude Code
 
-`images/claude-code/Dockerfile` builds an image for Workbenches that run Claude Code: Node 22, git, ssh, curl, and the stock ACP adapter [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp), pinned to 0.109.1, the version that declares support for MCP servers of type `acp`. The adapter is at `/opt/matara/bin/claude-agent-acp`, and runs as the non-root user `node` with a writable home (`/home/node`) and the working directory `/workspace`. `/home/node/.local/bin` is first on the `PATH` of the agent and of `workbench/exec`, so a tool installed there is found by name. Build it locally; nothing is published:
+`images/claude-code/Dockerfile` builds an image for Workbenches that run Claude Code: Node 26, git, ssh, curl, and the stock ACP adapter [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp), pinned to 0.109.1, the version that declares support for MCP servers of type `acp`. The adapter is at `/opt/matara/bin/claude-agent-acp`, and runs as the non-root user `node` with a writable home (`/home/node`) and the working directory `/workspace`. `/home/node/.local/bin` is first on the `PATH` of the agent and of `workbench/exec`, so a tool installed there is found by name. Build it locally; nothing is published:
 
 ```sh
 docker build -t ducktory-workbench-claude-code:local images/claude-code
