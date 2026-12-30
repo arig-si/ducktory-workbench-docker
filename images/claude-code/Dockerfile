@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+FROM node:26-bookworm-slim
 
 ARG CLAUDE_AGENT_ACP_VERSION=0.109.1
 
